@@ -1,0 +1,228 @@
+name: Android Debug APK & Release CI/CD
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_signed_release:
+        description: "Gerar também APK Release assinado (exige secrets RELEASE_KEYSTORE_BASE64, STORE_PASSWORD e KEY_PASSWORD)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build, Verify Signature & Publish APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2 -Xmx4g
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & accept licenses
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: latest
+
+      - name: Install Android SDK Platform 37 & Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "build-tools;36.0.0"
+
+          if sdkmanager --list | grep -q "platforms;android-37.0"; then
+            sdkmanager "platforms;android-37.0"
+          else
+            sdkmanager "platforms;android-37" || true
+          fi
+
+          # Bridge minor-version directory naming mismatch in AGP 9.1+ (android-37.0 vs android-37)
+          PLATFORMS_DIR="$SDK_ROOT/platforms"
+          if [ -d "$PLATFORMS_DIR/android-37.0" ] && [ ! -e "$PLATFORMS_DIR/android-37" ]; then
+            ln -s "$PLATFORMS_DIR/android-37.0" "$PLATFORMS_DIR/android-37"
+            echo "Created symlink: android-37 -> android-37.0"
+          fi
+          ls -la "$PLATFORMS_DIR"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Restore and validate debug.keystore (fix missing keystore signing error)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f debug.keystore
+
+          if [ -s "debug.keystore.base64" ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64..."
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "::warning::debug.keystore.base64 inválido — gerando novo debug.keystore compatível."
+              rm -f debug.keystore
+            fi
+          fi
+
+          if [ ! -f "debug.keystore" ]; then
+            echo "Generating compatible debug.keystore (androiddebugkey / android)..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storetype PKCS12 \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          echo "Debug keystore fingerprint:"
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA1:|SHA256:"
+
+      - name: Ensure release signing safety check
+        id: release_check
+        shell: bash
+        env:
+          HAS_KS: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_SP: ${{ secrets.STORE_PASSWORD != '' }}
+          HAS_KP: ${{ secrets.KEY_PASSWORD != '' }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REQ_RELEASE: ${{ inputs.build_signed_release == true }}
+        run: |
+          if [ "$HAS_KS" = "true" ] && [ "$HAS_SP" = "true" ] && [ "$HAS_KP" = "true" ] && { [ "$IS_TAG" = "true" ] || [ "$REQ_RELEASE" = "true" ]; }; then
+            echo "build_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_release=false" >> "$GITHUB_OUTPUT"
+            echo "Release assinada não solicitada ou secrets ausentes — publicando APK Debug via Release."
+          fi
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Debug APK signature & prepare release asset
+        id: debug_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::APK de debug não encontrado em $SRC_APK"
+            exit 1
+          fi
+
+          VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0")"
+          OUT_DIR="dist"
+          mkdir -p "$OUT_DIR"
+          OUT_APK="$OUT_DIR/RoomScan-Offline-3D-debug-v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}.apk"
+          cp "$SRC_APK" "$OUT_APK"
+
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK signature with $APKSIGNER..."
+            "$APKSIGNER" verify --print-certs "$OUT_APK"
+          else
+            echo "::warning::apksigner não localizado; validando arquivo zip/apk."
+            unzip -tq "$OUT_APK" >/dev/null
+          fi
+
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_tag=debug-v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh "$OUT_DIR"
+
+      - name: Restore Release Keystore & Build Signed Release APK (optional)
+        if: steps.release_check.outputs.build_release == 'true'
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks
+          KEYSTORE_PATH="$PWD/my-upload-key.jks" \
+            STORE_PASSWORD="$STORE_PASSWORD" \
+            KEY_PASSWORD="$KEY_PASSWORD" \
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+          SRC_REL="app/build/outputs/apk/release/app-release.apk"
+          OUT_REL="dist/RoomScan-Offline-3D-release-v${{ steps.debug_apk.outputs.version_name }}-b${GITHUB_RUN_NUMBER}.apk"
+          cp "$SRC_REL" "$OUT_REL"
+
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$OUT_REL"
+          fi
+          sha256sum "$OUT_REL" > "${OUT_REL}.sha256"
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: roomscan-offline-3d-apks-b${{ github.run_number }}
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish Debug APK via GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.debug_apk.outputs.release_tag }}
+          name: "RoomScan Offline 3D — ${{ steps.debug_apk.outputs.release_tag }}"
+          body: |
+            Build automático gerado via GitHub Actions (run #${{ github.run_number }}).
+
+            - **Tipo:** Debug APK assinado (verificado via `apksigner`)
+            - **Commit:** `${{ github.sha }}`
+            - **Branch/Ref:** `${{ github.ref_name }}`
+            - **SHA-256:** incluído no arquivo `.sha256` anexo.
+            - **Obs.:** Para ativar detecção automática pela câmera, inclua `efficientdet_lite0.tflite` em `app/src/main/assets/`.
+          prerelease: ${{ steps.debug_apk.outputs.is_prerelease }}
+          make_latest: ${{ steps.debug_apk.outputs.is_prerelease == 'false' && 'true' || 'false' }}
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup sensitive keystores
+        if: always()
+        run: rm -f my-upload-key.jks debug.keystore
