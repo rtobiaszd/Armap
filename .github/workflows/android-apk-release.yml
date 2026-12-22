@@ -40,26 +40,49 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK & accept licenses
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: latest
-
-      - name: Install Android SDK Platform 37 & Build Tools
+      - name: Configure pre-installed Android SDK & install Platform 37
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK não encontrado em $SDK_ROOT"
+            exit 1
+          fi
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager não encontrado em $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "Using SDK_ROOT=$SDK_ROOT"
+          echo "Using SDKMANAGER=$SDKMANAGER"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "build-tools;36.0.0"
+          # Accept licenses without SIGPIPE failing pipefail
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
 
-          if sdkmanager --list | grep -q "platforms;android-37.0"; then
-            sdkmanager "platforms;android-37.0"
+          # Install required platform tools & build tools (never install deprecated 'tools' package)
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0"
+
+          # Query available API 37 platform package safely
+          SDK_LIST="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null || true)"
+          if printf '%s\n' "$SDK_LIST" | grep -q "platforms;android-37\.0"; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0"
+          elif printf '%s\n' "$SDK_LIST" | grep -q "platforms;android-37"; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37"
           else
-            sdkmanager "platforms;android-37" || true
+            echo "::warning::Plataforma android-37 não listada; tentando instalar android-37.0 diretamente..."
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" || "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" || true
           fi
 
           # Bridge minor-version directory naming mismatch in AGP 9.1+ (android-37.0 vs android-37)
@@ -69,6 +92,7 @@ jobs:
             echo "Created symlink: android-37 -> android-37.0"
           fi
           ls -la "$PLATFORMS_DIR"
+          ls -la "$SDK_ROOT/build-tools"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -147,7 +171,7 @@ jobs:
           OUT_APK="$OUT_DIR/RoomScan-3D-Objects-debug-v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}.apk"
           cp "$SRC_APK" "$OUT_APK"
 
-          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)"
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             echo "Verifying APK signature with $APKSIGNER..."
             "$APKSIGNER" verify --print-certs "$OUT_APK"
@@ -189,7 +213,7 @@ jobs:
           OUT_REL="dist/RoomScan-3D-Objects-release-v${{ steps.debug_apk.outputs.version_name }}-b${GITHUB_RUN_NUMBER}.apk"
           cp "$SRC_REL" "$OUT_REL"
 
-          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)"
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "$OUT_REL"
           fi
@@ -198,7 +222,7 @@ jobs:
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: roomscan-offline-3d-apks-b${{ github.run_number }}
+          name: roomscan-3d-objects-apks-b${{ github.run_number }}
           path: dist/*
           retention-days: 30
           if-no-files-found: error
@@ -208,7 +232,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.debug_apk.outputs.release_tag }}
-          name: "RoomScan Offline 3D — ${{ steps.debug_apk.outputs.release_tag }}"
+          name: "RoomScan 3D Objects — ${{ steps.debug_apk.outputs.release_tag }}"
           body: |
             Build automático gerado via GitHub Actions (run #${{ github.run_number }}).
 
