@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.FrameDetection2D
+import com.example.ai.LiveSceneSuggestion
 import com.example.ai.Object3DTracker
 import com.example.ai.RealFrameSnapshot
 import com.example.ai.TrackerStatus
@@ -53,6 +54,7 @@ data class ScanUiState(
     val pointCloudSamples: List<Point3D> = emptyList(),
     val scannedObjects: List<ScannedObject3D> = emptyList(),
     val liveDetections: List<FrameDetection2D> = emptyList(),
+    val liveSuggestions: List<LiveSceneSuggestion> = emptyList(),
     val trackerStatus: TrackerStatus = TrackerStatus.Idle,
     val arAvailable: Boolean = false,
     val usedDepthApi: Boolean = false,
@@ -118,6 +120,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(liveDetections = detections) }
     }
 
+    fun updateLiveSuggestions(suggestions: List<LiveSceneSuggestion>) {
+        _uiState.update { it.copy(liveSuggestions = suggestions) }
+    }
+
+    fun capturedWallSides(): Set<String> =
+        seenWallIds.values.mapNotNull { it.wallSide }.toSet()
+
     fun startNewMapping() {
         lastWifiX = null
         lastWifiZ = null
@@ -139,6 +148,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 pointCloudSamples = emptyList(),
                 scannedObjects = emptyList(),
                 liveDetections = emptyList(),
+                liveSuggestions = emptyList(),
                 usedDepthApi = false,
                 ambientIntensity = 1.0f,
                 ambientColorHex = null,
@@ -207,8 +217,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         snapshot.walls.forEach { wall ->
-            val prev = seenWallIds[wall.id]
-            seenWallIds[wall.id] = wall.copy(
+            val wallKey = if (!wall.wallSide.isNullOrBlank()) "${wall.roomName}_${wall.wallSide}" else wall.id
+            val prev = seenWallIds[wallKey]
+            seenWallIds[wallKey] = wall.copy(
                 dominantColorHex = wall.dominantColorHex ?: prev?.dominantColorHex,
                 texturePath = wall.texturePath ?: prev?.texturePath,
             )
@@ -242,7 +253,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun registerDetectedObject3D(candidate: ScannedObject3D) {
+    fun registerDetectedObject3D(candidate: ScannedObject3D, toastOverride: String? = null) {
         _uiState.update { st ->
             val merged = Object3DTracker.mergeWithSpatialNms(st.scannedObjects, candidate)
             val reclassified = AutoRoomClassifier.autoAssignRooms(merged)
@@ -250,9 +261,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             st.copy(
                 scannedObjects = reclassified,
                 activeRoom = activeRoom,
-                toastMessage = if (candidate.captureSource == "TOQUE_AR") "Capturado: ${candidate.displayName}" else st.toastMessage,
+                toastMessage = toastOverride ?: if (candidate.captureSource == "TOQUE_AR") "Capturado: ${candidate.displayName}" else st.toastMessage,
             )
         }
+    }
+
+    fun showToast(message: String) {
+        _uiState.update { it.copy(toastMessage = message) }
     }
 
     fun existingFloorTextureMap(): Map<String, String?> =

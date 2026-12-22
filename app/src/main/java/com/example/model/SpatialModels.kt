@@ -53,6 +53,8 @@ enum class ObjectCategory(
     WARDROBE("Guarda-Roupa", 1.60f, 0.58f, 2.10f, 0.65f, 3.00f, 1.40f, 2.60f),
     PLANT("Planta", 0.45f, 0.45f, 1.12f, 0.20f, 1.10f, 0.30f, 2.20f),
     COUNTER("Bancada / Superfície", 1.10f, 0.65f, 0.88f, 0.35f, 3.50f, 0.30f, 1.50f),
+    DOOR("Porta", 0.85f, 0.12f, 2.10f, 0.60f, 1.40f, 1.75f, 2.40f),
+    WINDOW("Janela", 1.20f, 0.14f, 1.10f, 0.55f, 2.80f, 0.55f, 1.85f),
     UNKNOWN("Objeto Real", 0.65f, 0.65f, 0.75f, 0.20f, 3.00f, 0.20f, 2.50f);
 
     companion object {
@@ -66,6 +68,8 @@ enum class ObjectCategory(
             "desk" -> DESK
             "wardrobe", "cabinet" -> WARDROBE
             "potted plant", "plant" -> PLANT
+            "door" -> DOOR
+            "window" -> WINDOW
             else -> UNKNOWN
         }
 
@@ -100,6 +104,7 @@ data class CapturedPlaneSegment(
     val texturePath: String? = null,
     val lightIntensity: Float = 1.0f,
     val roomName: String = "Ambiente 1",
+    val wallSide: String? = null,
 )
 
 @Serializable

@@ -80,12 +80,17 @@ class Object3DTracker(
     private val onLiveDetections: (List<FrameDetection2D>) -> Unit,
 ) {
     private var objectDetector: ObjectDetector? = null
+    private val sceneAnalyzer = LiveSceneAnalyzer()
     private val isProcessing = AtomicBoolean(false)
     private val lastInferenceMs = AtomicLong(0L)
     private val lastSurfaceSampleMs = AtomicLong(0L)
+    private val lastSceneAnalyzeMs = AtomicLong(0L)
 
     private val _status = MutableStateFlow<TrackerStatus>(TrackerStatus.Idle)
     val status: StateFlow<TrackerStatus> = _status.asStateFlow()
+
+    private val _liveSuggestions = MutableStateFlow<List<LiveSceneSuggestion>>(emptyList())
+    val liveSuggestions: StateFlow<List<LiveSceneSuggestion>> = _liveSuggestions.asStateFlow()
 
     @Volatile
     private var lastFrameWidth: Int = 640
@@ -95,6 +100,18 @@ class Object3DTracker(
 
     @Volatile
     private var lastCameraBitmap: Bitmap? = null
+
+    @Volatile
+    private var lastPitchDegrees: Float = 0f
+
+    @Volatile
+    private var lastMediaPipeDets: List<FrameDetection2D> = emptyList()
+
+    fun updatePitchDegrees(pitchDegrees: Float) {
+        lastPitchDegrees = pitchDegrees
+    }
+
+    fun latestSuggestions(): List<LiveSceneSuggestion> = _liveSuggestions.value
 
     fun initialize() {
         if (objectDetector != null) return
@@ -166,6 +183,7 @@ class Object3DTracker(
                 imageHeight = lastFrameHeight,
             )
         }
+        lastMediaPipeDets = detections
         onLiveDetections(detections)
     }
 
@@ -202,6 +220,18 @@ class Object3DTracker(
             old?.recycle()
             lastSurfaceSampleMs.set(now)
 
+            if (now - lastSceneAnalyzeMs.get() >= LIVE_SCENE_INTERVAL_MS) {
+                lastSceneAnalyzeMs.set(now)
+                runCatching {
+                    val pose = frame.camera.pose
+                    val zAxis = FloatArray(3)
+                    pose.getTransformedAxis(2, 1f, zAxis, 0)
+                    val fwdY = (-zAxis[1]).coerceIn(-1f, 1f)
+                    lastPitchDegrees = Math.toDegrees(kotlin.math.asin(fwdY.toDouble())).toFloat()
+                    _liveSuggestions.value = sceneAnalyzer.analyze(bitmap, lastPitchDegrees, lastMediaPipeDets)
+                }
+            }
+
             if (needInference) {
                 val mpImage = BitmapImageBuilder(bitmap).build()
                 val monotonicTs = maxOf(now, lastInferenceMs.get() + 1L)
@@ -217,26 +247,37 @@ class Object3DTracker(
 
     /**
      * Universal non-ARCore frame feed (from CameraX ImageAnalysis).
-     * Stores the live RGB frame for real JPEG texture cropping AND runs MediaPipe if .tflite exists.
+     * Stores the live RGB frame for real JPEG texture cropping, runs instant CPU scene analysis,
+     * AND runs MediaPipe if .tflite exists.
      */
     fun analyzeBitmap(bitmap: Bitmap, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
         val now = SystemClock.uptimeMillis()
         val needInference = objectDetector != null &&
             (now - lastInferenceMs.get() >= minIntervalMs) &&
             isProcessing.compareAndSet(false, true)
-        val needTextureSample = (now - lastSurfaceSampleMs.get() >= 250L)
+        val needTextureSample = (now - lastSurfaceSampleMs.get() >= 220L)
+        val needSceneAnalysis = (now - lastSceneAnalyzeMs.get() >= LIVE_SCENE_INTERVAL_MS)
 
-        if (!needInference && !needTextureSample) return
+        if (!needInference && !needTextureSample && !needSceneAnalysis) return
 
         try {
             lastFrameWidth = bitmap.width
             lastFrameHeight = bitmap.height
 
-            val old = lastCameraBitmap
-            val stableCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            lastCameraBitmap = stableCopy
-            old?.recycle()
-            lastSurfaceSampleMs.set(now)
+            if (needTextureSample) {
+                val old = lastCameraBitmap
+                val stableCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                lastCameraBitmap = stableCopy
+                old?.recycle()
+                lastSurfaceSampleMs.set(now)
+            }
+
+            if (needSceneAnalysis) {
+                lastSceneAnalyzeMs.set(now)
+                runCatching {
+                    _liveSuggestions.value = sceneAnalyzer.analyze(bitmap, lastPitchDegrees, lastMediaPipeDets)
+                }
+            }
 
             if (needInference) {
                 val mpCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
@@ -634,12 +675,11 @@ class Object3DTracker(
     }.getOrNull()
 
     /**
-     * Non-ARCore real wall/floor sector capture from CameraX live RGB frame + IMU heading/pitch.
-     * - Level view (pitch in -25°..35°): projects a real textured wall segment along yaw.
-     * - Downward view (pitch < -25°): projects a real textured floor patch onto floor plane.
+     * Orthogonal cardinal room wall/floor capture for non-ARCore devices.
+     * Snaps walls cleanly to N (0°), E (90°), S (180°), W (270°) so rotating the phone
+     * builds a crisp rectangular room instead of messy overlapping angled segments.
      */
-    fun captureUniversalSector(
-        sectorId: String,
+    fun captureOrthogonalWallOrFloor(
         camX: Float,
         camY: Float,
         camZ: Float,
@@ -648,17 +688,20 @@ class Object3DTracker(
         ambientIntensity: Float,
         activeRoom: String,
         texturesDir: File?,
+        forceWall: Boolean = false,
+        roomHalfWidth: Float = 1.85f,
+        roomHalfLength: Float = 1.85f,
     ): CapturedPlaneSegment? {
         val camBitmap = lastCameraBitmap ?: return null
-        val yawRad = Math.toRadians(yawDegrees.toDouble())
-        val sinY = kotlin.math.sin(yawRad).toFloat()
-        val cosY = kotlin.math.cos(yawRad).toFloat()
+        val cardinal = snapToCardinal(yawDegrees)
 
-        return if (pitchDegrees < -25f) {
-            val downAngle = Math.toRadians((-pitchDegrees).toDouble()).coerceIn(0.30, 1.35)
-            val dist = (camY / kotlin.math.tan(downAngle)).toFloat().coerceIn(0.65f, 3.60f)
-            val fx = camX + sinY * dist
-            val fz = camZ - cosY * dist
+        return if (!forceWall && pitchDegrees < -24f) {
+            val yawRad = Math.toRadians(yawDegrees.toDouble())
+            val downAngle = Math.toRadians((-pitchDegrees).toDouble()).coerceIn(0.32, 1.35)
+            val dist = (camY / kotlin.math.tan(downAngle)).toFloat().coerceIn(0.55f, 2.80f)
+            val fx = camX + kotlin.math.sin(yawRad).toFloat() * dist
+            val fz = camZ - kotlin.math.cos(yawRad).toFloat() * dist
+            val sectorId = "fl_${(fx / 1.4f).roundToInt()}_${(fz / 1.4f).roundToInt()}"
             val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
                 bitmap = camBitmap,
                 centerU = camBitmap.width / 2f,
@@ -668,7 +711,7 @@ class Object3DTracker(
                 fileKey = "ufloor_$sectorId",
             ) ?: return null
 
-            val half = 0.70f
+            val half = 0.90f
             CapturedPlaneSegment(
                 id = sectorId,
                 kind = SurfaceKind.FLOOR,
@@ -678,9 +721,9 @@ class Object3DTracker(
                 normalX = 0f,
                 normalY = 1f,
                 normalZ = 0f,
-                widthMeters = 1.40f,
-                heightMeters = 1.40f,
-                rotationYDegrees = round2(yawDegrees),
+                widthMeters = 1.80f,
+                heightMeters = 1.80f,
+                rotationYDegrees = 0f,
                 polygonXZ = listOf(
                     Point2D(round2(fx - half), round2(fz - half)),
                     Point2D(round2(fx + half), round2(fz - half)),
@@ -692,49 +735,205 @@ class Object3DTracker(
                 texturePath = appearance.texturePath,
                 lightIntensity = ambientIntensity,
                 roomName = activeRoom,
+                wallSide = null,
             )
-        } else if (pitchDegrees in -25f..35f) {
-            val wallDist = 2.05f
-            val wx = camX + sinY * wallDist
-            val wz = camZ - cosY * wallDist
+        } else if (forceWall || pitchDegrees in -22f..28f) {
             val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
                 bitmap = camBitmap,
                 centerU = camBitmap.width / 2f,
-                centerV = camBitmap.height / 2f,
-                patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.26f,
+                centerV = camBitmap.height * 0.38f,
+                patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.25f,
                 texturesDir = texturesDir,
-                fileKey = "uwall_$sectorId",
+                fileKey = "uwall_${activeRoom}_${cardinal.side}",
             ) ?: return null
 
-            val halfW = 0.75f
-            val perpX = cosY * halfW
-            val perpZ = sinY * halfW
+            val wx: Float
+            val wz: Float
+            val segW: Float
+            val nX: Float
+            val nZ: Float
+            when (cardinal.side) {
+                "N" -> {
+                    wx = camX * 0.25f; wz = camZ * 0.25f - roomHalfLength
+                    segW = roomHalfWidth * 2f; nX = 0f; nZ = 1f
+                }
+                "S" -> {
+                    wx = camX * 0.25f; wz = camZ * 0.25f + roomHalfLength
+                    segW = roomHalfWidth * 2f; nX = 0f; nZ = -1f
+                }
+                "E" -> {
+                    wx = camX * 0.25f + roomHalfWidth; wz = camZ * 0.25f
+                    segW = roomHalfLength * 2f; nX = -1f; nZ = 0f
+                }
+                else -> { // "W"
+                    wx = camX * 0.25f - roomHalfWidth; wz = camZ * 0.25f
+                    segW = roomHalfLength * 2f; nX = 1f; nZ = 0f
+                }
+            }
+            val halfW = segW / 2f
+            val rad = Math.toRadians(cardinal.wallRotY.toDouble())
+            val dx = kotlin.math.cos(rad).toFloat() * halfW
+            val dz = kotlin.math.sin(rad).toFloat() * halfW
+
             CapturedPlaneSegment(
-                id = sectorId,
+                id = "wall_${activeRoom}_${cardinal.side}",
                 kind = SurfaceKind.WALL,
                 centerX = round2(wx),
                 centerY = 1.25f,
                 centerZ = round2(wz),
-                normalX = -sinY,
+                normalX = nX,
                 normalY = 0f,
-                normalZ = cosY,
-                widthMeters = 1.50f,
+                normalZ = nZ,
+                widthMeters = round2(segW),
                 heightMeters = 2.50f,
-                rotationYDegrees = round2(yawDegrees),
+                rotationYDegrees = cardinal.wallRotY,
                 polygonXZ = listOf(
-                    Point2D(round2(wx - perpX), round2(wz - perpZ)),
-                    Point2D(round2(wx + perpX), round2(wz + perpZ)),
+                    Point2D(round2(wx - dx), round2(wz - dz)),
+                    Point2D(round2(wx + dx), round2(wz + dz)),
                 ),
                 dominantColorHex = appearance.dominantColorHex,
                 roughness = appearance.roughness,
                 texturePath = appearance.texturePath,
                 lightIntensity = ambientIntensity,
                 roomName = activeRoom,
+                wallSide = cardinal.side,
             )
         } else {
             null
         }
     }
+
+    /**
+     * Commits a live AI suggestion (or user-relabeled suggestion) straight into 2D/3D space,
+     * cropping its exact normalized bounding box JPEG texture from the live camera frame.
+     */
+    fun commitSuggestionTo3D(
+        suggestion: LiveSceneSuggestion,
+        overrideCategory: ObjectCategory? = null,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        ambientIntensity: Float,
+        activeRoom: String,
+        texturesDir: File?,
+        isWallStructureOverride: Boolean = false,
+        isFloorStructureOverride: Boolean = false,
+        roomHalfWidth: Float = 1.85f,
+        roomHalfLength: Float = 1.85f,
+    ): Pair<CapturedPlaneSegment?, ScannedObject3D?> {
+        val targetCat = overrideCategory ?: suggestion.category
+        if (isFloorStructureOverride || (overrideCategory == null && suggestion.surfaceKind == SurfaceKind.FLOOR)) {
+            val floor = captureOrthogonalWallOrFloor(
+                camX = camX, camY = camY, camZ = camZ,
+                yawDegrees = yawDegrees, pitchDegrees = -42f,
+                ambientIntensity = ambientIntensity,
+                activeRoom = activeRoom, texturesDir = texturesDir,
+                forceWall = false, roomHalfWidth = roomHalfWidth, roomHalfLength = roomHalfLength,
+            )
+            return floor to null
+        }
+
+        if (isWallStructureOverride || (overrideCategory == null && suggestion.surfaceKind == SurfaceKind.WALL && targetCat == ObjectCategory.UNKNOWN)) {
+            val wall = captureOrthogonalWallOrFloor(
+                camX = camX, camY = camY, camZ = camZ,
+                yawDegrees = yawDegrees, pitchDegrees = 0f,
+                ambientIntensity = ambientIntensity,
+                activeRoom = activeRoom, texturesDir = texturesDir,
+                forceWall = true, roomHalfWidth = roomHalfWidth, roomHalfLength = roomHalfLength,
+            )
+            return wall to null
+        }
+
+        val camBitmap = lastCameraBitmap
+        val id = UUID.randomUUID().toString()
+        val appearance = if (camBitmap != null) {
+            val bmpBox = RectF(
+                suggestion.boxNorm.left * camBitmap.width,
+                suggestion.boxNorm.top * camBitmap.height,
+                suggestion.boxNorm.right * camBitmap.width,
+                suggestion.boxNorm.bottom * camBitmap.height,
+            )
+            SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "sug_$id")
+        } else null
+
+        val cardinal = snapToCardinal(yawDegrees)
+        val isArchitectural = targetCat == ObjectCategory.DOOR || targetCat == ObjectCategory.WINDOW
+        val normCenterX = suggestion.boxNorm.centerX() - 0.5f
+
+        val ox: Float
+        val oz: Float
+        val oy: Float
+        val rotY: Float
+        if (isArchitectural) {
+            // Snap Doors & Windows cleanly onto the nearest cardinal room wall
+            val alongOffset = (normCenterX * 2.1f).coerceIn(-roomHalfWidth + 0.55f, roomHalfWidth - 0.55f)
+            when (cardinal.side) {
+                "N" -> { ox = camX * 0.25f + alongOffset; oz = camZ * 0.25f - roomHalfLength + 0.04f }
+                "S" -> { ox = camX * 0.25f - alongOffset; oz = camZ * 0.25f + roomHalfLength - 0.04f }
+                "E" -> { ox = camX * 0.25f + roomHalfWidth - 0.04f; oz = camZ * 0.25f + alongOffset }
+                else -> { ox = camX * 0.25f - roomHalfWidth + 0.04f; oz = camZ * 0.25f - alongOffset }
+            }
+            oy = if (targetCat == ObjectCategory.WINDOW) 1.0f else 0f
+            rotY = cardinal.wallRotY
+        } else {
+            val boxH = suggestion.boxNorm.height().coerceIn(0.14f, 0.90f)
+            val estDist = (targetCat.defaultHeight / (boxH * 0.95f)).coerceIn(0.85f, 3.40f)
+            val objYawRad = Math.toRadians((yawDegrees + normCenterX * 56f).toDouble())
+            ox = camX + kotlin.math.sin(objYawRad).toFloat() * estDist
+            oz = camZ - kotlin.math.cos(objYawRad).toFloat() * estDist
+            oy = 0f
+            rotY = cardinal.wallRotY
+        }
+
+        val obj = ScannedObject3D(
+            id = id,
+            category = targetCat,
+            displayName = targetCat.displayNamePt,
+            confidence = suggestion.confidence.coerceAtLeast(0.75f),
+            x = round2(ox),
+            y = round2(oy),
+            z = round2(oz),
+            rotationYDegrees = rotY,
+            widthMeters = round2(targetCat.defaultWidth),
+            depthMeters = round2(targetCat.defaultDepth),
+            heightMeters = round2(targetCat.defaultHeight),
+            roomName = activeRoom,
+            detectionCount = 1,
+            dominantColorHex = appearance?.dominantColorHex ?: suggestion.dominantColorHex,
+            secondaryColorHex = appearance?.secondaryColorHex ?: suggestion.secondaryColorHex,
+            roughness = appearance?.roughness ?: suggestion.roughness,
+            texturePath = appearance?.texturePath,
+            captureSource = if (suggestion.isFromMediaPipe) "IA_MEDIAPIPE" else "IA_AO_VIVO",
+        )
+        return null to obj
+    }
+
+    /**
+     * Backward-compatible wrapper routing to clean orthogonal room wall/floor capture.
+     */
+    fun captureUniversalSector(
+        sectorId: String,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        ambientIntensity: Float,
+        activeRoom: String,
+        texturesDir: File?,
+    ): CapturedPlaneSegment? = captureOrthogonalWallOrFloor(
+        camX = camX,
+        camY = camY,
+        camZ = camZ,
+        yawDegrees = yawDegrees,
+        pitchDegrees = pitchDegrees,
+        ambientIntensity = ambientIntensity,
+        activeRoom = activeRoom,
+        texturesDir = texturesDir,
+        forceWall = false,
+    )
 
     /**
      * Projects a live MediaPipe detection into 3D space on non-ARCore devices using
@@ -965,13 +1164,26 @@ class Object3DTracker(
         return sqrt(dx * dx + dy * dy + dz * dz)
     }
 
+    data class CardinalInfo(val side: String, val wallRotY: Float)
+
     companion object {
         const val MODEL_ASSET_NAME = "efficientdet_lite0.tflite"
         const val SCORE_THRESHOLD = 0.50f
         const val MAX_RESULTS = 8
         const val INFERENCE_INTERVAL_MS = 320L
         const val SURFACE_SAMPLE_INTERVAL_MS = 480L
+        const val LIVE_SCENE_INTERVAL_MS = 220L
         const val SPATIAL_NMS_RADIUS_METERS = 0.68f
+
+        fun snapToCardinal(yawDegrees: Float): CardinalInfo {
+            val norm = ((yawDegrees % 360f) + 360f) % 360f
+            return when {
+                norm >= 315f || norm < 45f -> CardinalInfo("N", 0f)
+                norm in 45f..135f -> CardinalInfo("E", 90f)
+                norm in 135f..225f -> CardinalInfo("S", 180f)
+                else -> CardinalInfo("W", 270f)
+            }
+        }
 
         /**
          * 3D Spatial Non-Maximum Suppression (NMS):

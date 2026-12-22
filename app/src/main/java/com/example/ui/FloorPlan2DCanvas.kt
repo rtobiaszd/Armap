@@ -364,6 +364,18 @@ private fun DrawScope.drawRealFurniturePlan(
                 drawRoundRect(realFill, tl, Size(w, d), CornerRadius(4f, 4f))
                 drawRoundRect(realStroke, tl, Size(w, d), CornerRadius(4f, 4f), style = Stroke(1.2.dp.toPx()))
             }
+            ObjectCategory.WINDOW -> {
+                val band = max(d, 7.dp.toPx())
+                drawRect(Color(0xFFBAE6FD), Offset(center.x - w / 2f, center.y - band / 2f), Size(w, band))
+                drawLine(AccentBlue, Offset(center.x - w / 2f, center.y - band / 2f), Offset(center.x + w / 2f, center.y - band / 2f), strokeWidth = 1.6.dp.toPx())
+                drawLine(AccentBlue, Offset(center.x - w / 2f, center.y + band / 2f), Offset(center.x + w / 2f, center.y + band / 2f), strokeWidth = 1.6.dp.toPx())
+                drawLine(SurfaceWhite, Offset(center.x - w / 2f, center.y), Offset(center.x + w / 2f, center.y), strokeWidth = 1.2.dp.toPx())
+            }
+            ObjectCategory.DOOR -> {
+                val band = max(d, 6.dp.toPx())
+                drawRect(DoorArc.copy(alpha = 0.25f), Offset(center.x - w / 2f, center.y - band / 2f), Size(w, band))
+                drawLine(DoorArc, Offset(center.x - w / 2f, center.y), Offset(center.x + w / 2f, center.y), strokeWidth = 2.dp.toPx())
+            }
             else -> {
                 drawRect(realFill, tl, Size(w, d))
                 drawRect(realStroke, tl, Size(w, d), style = Stroke(1.2.dp.toPx()))
@@ -371,7 +383,7 @@ private fun DrawScope.drawRealFurniturePlan(
         }
     }
 
-    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT) {
+    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT && obj.category != ObjectCategory.DOOR && obj.category != ObjectCategory.WINDOW) {
         val m = textMeasurer.measure(obj.category.displayNamePt, style = labelStyle)
         drawText(m, topLeft = Offset(center.x - m.size.width / 2f, center.y - m.size.height / 2f))
     }

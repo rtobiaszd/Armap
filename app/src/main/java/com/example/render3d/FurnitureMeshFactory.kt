@@ -105,6 +105,8 @@ object FurnitureMeshFactory {
             ObjectCategory.REFRIGERATOR -> buildFridgeParts(w, h, d, primary, secondary, r)
             ObjectCategory.WARDROBE -> buildWardrobeParts(w, h, d, primary, secondary, r)
             ObjectCategory.PLANT -> buildPlantParts(w, h, d, primary, secondary, r)
+            ObjectCategory.DOOR -> buildDoorParts(w, h, d, primary, secondary, r)
+            ObjectCategory.WINDOW -> buildWindowParts(w, h, d, primary, secondary, r)
             ObjectCategory.UNKNOWN -> listOf(
                 PartBox("body", 0f, h / 2f, 0f, w, h, d, primary, roughness = r, usePrimaryTexture = true),
             )
@@ -346,6 +348,44 @@ object FurnitureMeshFactory {
             PartBox("stem", 0f, potH + stemH / 2f, 0f, 0.06f, stemH, 0.06f, darken(secondary, 0.72f), isCylinder = true),
             PartBox("foliage_lower", 0f, potH + stemH + crownH * 0.3f, 0f, crownW, crownH * 0.55f, crownW, primary, isCylinder = true, roughness = r, usePrimaryTexture = true),
             PartBox("foliage_top", 0f, potH + stemH + crownH * 0.72f, 0f, crownW * 0.68f, crownH * 0.45f, crownW * 0.68f, primary, isCylinder = true, roughness = r, usePrimaryTexture = true),
+        )
+    }
+
+    private fun buildDoorParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val frameT = 0.07f
+        val frameD = d.coerceAtLeast(0.11f)
+        val leafW = (w - frameT * 2f).coerceAtLeast(0.45f)
+        val leafH = (h - frameT).coerceAtLeast(1.40f)
+        return listOf(
+            PartBox("frame_left", -w / 2f + frameT / 2f, h / 2f, 0f, frameT, h, frameD, secondary, roughness = 0.58f),
+            PartBox("frame_right", w / 2f - frameT / 2f, h / 2f, 0f, frameT, h, frameD, secondary, roughness = 0.58f),
+            PartBox("frame_top", 0f, h - frameT / 2f, 0f, w, frameT, frameD, secondary, roughness = 0.58f),
+            PartBox("door_leaf", 0f, leafH / 2f, 0f, leafW, leafH, frameD * 0.48f, primary, roughness = r, usePrimaryTexture = true),
+            PartBox("handle", leafW * 0.34f, leafH * 0.46f, frameD * 0.38f, 0.11f, 0.035f, 0.06f, Color(0xFF94A3B8), metallic = 0.85f, roughness = 0.22f),
+            PartBox("handle_back", leafW * 0.34f, leafH * 0.46f, -frameD * 0.38f, 0.11f, 0.035f, 0.06f, Color(0xFF94A3B8), metallic = 0.85f, roughness = 0.22f),
+        )
+    }
+
+    private fun buildWindowParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val sillY = 0.95f
+        val frameT = 0.06f
+        val frameD = d.coerceAtLeast(0.12f)
+        val innerW = (w - frameT * 2f).coerceAtLeast(0.30f)
+        val innerH = (h - frameT * 2f).coerceAtLeast(0.30f)
+        val glassTint = blend(primary, Color(0xFFBAE6FD), 0.60f)
+        return listOf(
+            PartBox("sill", 0f, sillY + frameT / 2f, 0f, w + 0.08f, frameT, frameD + 0.06f, secondary, roughness = 0.48f),
+            PartBox("top_bar", 0f, sillY + h - frameT / 2f, 0f, w, frameT, frameD, secondary, roughness = 0.48f),
+            PartBox("left_bar", -w / 2f + frameT / 2f, sillY + h / 2f, 0f, frameT, h, frameD, secondary, roughness = 0.48f),
+            PartBox("right_bar", w / 2f - frameT / 2f, sillY + h / 2f, 0f, frameT, h, frameD, secondary, roughness = 0.48f),
+            PartBox("mullion_v", 0f, sillY + h / 2f, 0f, 0.035f, innerH, frameD * 0.6f, secondary, roughness = 0.45f),
+            PartBox("glass_pane", 0f, sillY + h / 2f, 0f, innerW, innerH, 0.025f, glassTint, metallic = 0.15f, roughness = minOf(r, 0.16f)),
         )
     }
 

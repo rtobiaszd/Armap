@@ -3,6 +3,7 @@ package com.example.domain
 import com.example.model.CapturedPlaneSegment
 import com.example.model.DoorWay
 import com.example.model.FullScanProject
+import com.example.model.ObjectCategory
 import com.example.model.Point2D
 import com.example.model.Point3D
 import com.example.model.RoomStructure
@@ -54,11 +55,35 @@ object LocalRoomBuilder {
 
         val assignedObjects = AutoRoomClassifier.autoAssignRooms(objects)
 
+        // Deduplicate orthogonal cardinal walls per room (preferring textured segments)
+        val mergedWalls = mutableListOf<CapturedPlaneSegment>()
+        val cardinalSeen = mutableMapOf<String, Int>()
+        wallPlanes.forEach { w ->
+            val key = if (!w.wallSide.isNullOrBlank()) "${w.roomName}_${w.wallSide}" else null
+            if (key == null) {
+                mergedWalls.add(w)
+            } else {
+                val existingIdx = cardinalSeen[key]
+                if (existingIdx == null) {
+                    cardinalSeen[key] = mergedWalls.size
+                    mergedWalls.add(w)
+                } else {
+                    val prev = mergedWalls[existingIdx]
+                    if (w.texturePath != null || prev.texturePath == null) {
+                        mergedWalls[existingIdx] = w.copy(
+                            dominantColorHex = w.dominantColorHex ?: prev.dominantColorHex,
+                            texturePath = w.texturePath ?: prev.texturePath,
+                        )
+                    }
+                }
+            }
+        }
+
         // Collect all room keys from objects, floor planes, wall planes, and trajectory
         val roomNames = LinkedHashSet<String>()
         assignedObjects.forEach { roomNames.add(it.roomName) }
         floorPlanes.forEach { roomNames.add(it.roomName) }
-        wallPlanes.forEach { roomNames.add(it.roomName) }
+        mergedWalls.forEach { roomNames.add(it.roomName) }
         wifiPoints.forEach { roomNames.add(it.roomName) }
         if (roomNames.isEmpty()) roomNames.add("Ambiente 1")
 
@@ -66,7 +91,7 @@ object LocalRoomBuilder {
         val realFloorY = floorPlanes.map { it.centerY }.average().takeIf { !it.isNaN() }?.toFloat()
             ?: (pointCloudSamples.minOfOrNull { it.y } ?: 0f)
 
-        val estimatedCeiling = wallPlanes
+        val estimatedCeiling = mergedWalls
             .map { (it.centerY + it.heightMeters / 2f) - realFloorY }
             .filter { it in 1.8f..4.2f }
             .maxOrNull()
@@ -74,7 +99,7 @@ object LocalRoomBuilder {
 
         val rooms = roomNames.map { roomName ->
             val rFloors = floorPlanes.filter { it.roomName == roomName }
-            val rWalls = wallPlanes.filter { it.roomName == roomName }
+            val rWalls = mergedWalls.filter { it.roomName == roomName }
             val rObjs = assignedObjects.filter { it.roomName == roomName }
             val rWifi = wifiPoints.filter { it.roomName == roomName }
 
@@ -157,7 +182,7 @@ object LocalRoomBuilder {
 
         val roomMap = rooms.associateBy { it.name }
 
-        // Detect doorways ONLY across real room transitions
+        // Detect doorways across real room transitions AND recognized DOOR objects
         val doors = mutableListOf<DoorWay>()
         val seenPairs = mutableSetOf<Set<String>>()
         for (i in 1 until wifiPoints.size) {
@@ -172,6 +197,23 @@ object LocalRoomBuilder {
             }
         }
 
+        // Convert confirmed/recognized DOOR objects into architectural 2D DoorWay openings
+        assignedObjects.filter { it.category == ObjectCategory.DOOR }.forEach { doorObj ->
+            val normRot = ((doorObj.rotationYDegrees % 180f) + 180f) % 180f
+            val isHoriz = normRot < 45f || normRot > 135f
+            val dup = doors.any { hypot((it.x - doorObj.x).toDouble(), (it.z - doorObj.z).toDouble()) < 0.7 }
+            if (!dup) {
+                doors.add(
+                    DoorWay(
+                        x = snap(doorObj.x),
+                        z = snap(doorObj.z),
+                        isHorizontal = isHoriz,
+                        betweenRooms = doorObj.roomName to doorObj.roomName,
+                    ),
+                )
+            }
+        }
+
         // Cross-reference each object's height & position against real room bounds (preserving captured orientation!)
         val alignedObjects = assignedObjects.map { obj ->
             val room = roomMap[obj.roomName] ?: nearestRoom(obj.x, obj.z, rooms)
@@ -181,10 +223,10 @@ object LocalRoomBuilder {
                 val rotY = if (abs(obj.rotationYDegrees) > 1f) {
                     obj.rotationYDegrees
                 } else {
-                    computeWallAlignedRotation(obj, room, wallPlanes)
+                    computeWallAlignedRotation(obj, room, mergedWalls)
                 }
                 obj.copy(
-                    y = round2(realFloorY),
+                    y = round2(if (obj.category == ObjectCategory.WINDOW) realFloorY + 0.95f else realFloorY),
                     rotationYDegrees = round2(rotY),
                     roomName = room.name,
                 )
@@ -201,7 +243,7 @@ object LocalRoomBuilder {
             name = name,
             createdAtMillis = timestamp,
             rooms = rooms,
-            walls = wallPlanes,
+            walls = mergedWalls,
             floorPlanes = floorPlanes,
             doors = doors,
             objects = alignedObjects,
