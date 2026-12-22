@@ -111,6 +111,7 @@ object FurnitureMeshFactory {
             ObjectCategory.STAIRS -> buildStairsParts(w, h, d, primary, secondary, r)
             ObjectCategory.ROOF -> buildRoofParts(w, h, d, primary, secondary, r)
             ObjectCategory.FACADE -> buildFacadeParts(w, h, d, primary, secondary, r)
+            ObjectCategory.CORNER -> buildCornerParts(w, h, d, primary, secondary, r)
             ObjectCategory.UNKNOWN -> listOf(
                 PartBox("body", 0f, h / 2f, 0f, w, h, d, primary, roughness = r, usePrimaryTexture = true),
             )
@@ -470,6 +471,19 @@ object FurnitureMeshFactory {
             }
         }
         return list
+    }
+
+    private fun buildCornerParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val t = 0.14f
+        val wing = (maxOf(w, d) * 1.45f).coerceIn(0.28f, 0.52f)
+        return listOf(
+            PartBox("corner_spine", 0f, h / 2f, 0f, t, h, t, darken(secondary, 0.85f), roughness = r),
+            PartBox("corner_wing_x", wing / 2f, h / 2f, 0f, wing, h, t * 0.85f, primary, roughness = r, usePrimaryTexture = true),
+            PartBox("corner_wing_z", 0f, h / 2f, wing / 2f, t * 0.85f, h, wing, secondary, roughness = r),
+        )
     }
 
     private fun darken(c: Color, factor: Float): Color =

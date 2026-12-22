@@ -23,6 +23,7 @@ enum class TerrainType(val labelPt: String) {
     UNKNOWN("Analisando terreno..."),
     INDOOR_ROOM("Ambiente Interno"),
     CORRIDOR("Corredor"),
+    GARAGE("Garagem"),
     STAIRWELL("Área com Escada"),
     OUTDOOR_TERRAIN("Externo / Terreno"),
     BUILDING_FACADE("Fachada / Prédio"),
@@ -67,9 +68,10 @@ enum class ObjectCategory(
     DOOR("Porta", 0.85f, 0.12f, 2.10f, 0.60f, 1.40f, 1.75f, 2.40f),
     WINDOW("Janela", 1.20f, 0.14f, 1.10f, 0.55f, 2.80f, 0.55f, 1.85f),
     LOW_WALL("Mureta", 1.80f, 0.22f, 1.05f, 0.60f, 5.00f, 0.55f, 1.45f),
-    STAIRS("Escada", 1.15f, 2.40f, 1.65f, 0.65f, 3.20f, 0.60f, 3.40f),
+    STAIRS("Escada / Degraus", 1.15f, 2.10f, 1.20f, 0.60f, 3.60f, 0.20f, 3.40f),
     ROOF("Telhado", 3.40f, 2.60f, 0.85f, 1.20f, 9.00f, 0.35f, 2.40f),
     FACADE("Prédio", 4.50f, 0.55f, 5.40f, 2.00f, 14.00f, 2.60f, 14.00f),
+    CORNER("Quina", 0.24f, 0.24f, 2.50f, 0.14f, 0.45f, 1.10f, 3.20f),
     UNKNOWN("Estrutura", 0.65f, 0.65f, 0.75f, 0.20f, 3.00f, 0.20f, 2.50f);
 
     companion object {

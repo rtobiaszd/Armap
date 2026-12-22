@@ -145,6 +145,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -659,18 +660,13 @@ fun LiveArScanScreen(
                                 if (mesh != null) {
                                     viewModel.onCameraPoseUpdated(universalPose.x, universalPose.y, universalPose.z)
                                     viewModel.updateTerrainAndMeshStats(mesh.terrainType, mesh.globalRefinementPercent, mesh.totalMeshCells)
-                                    viewModel.applyRealSpatialSnapshot(
-                                        RealFrameSnapshot(
-                                            floors = mesh.refinedFloors,
-                                            walls = mesh.refinedWalls,
-                                            planeObjects = emptyList(),
-                                            pointCloudSamples = mesh.pointCloud,
-                                            ambientLight = AmbientLightData(universalPose.ambientIntensity, "#FFFFFF"),
-                                            usedDepthApi = false,
-                                            trackingFloorY = 0f,
-                                        ),
+                                    viewModel.applyAuthoritativeArchMesh(
+                                        floors = mesh.refinedFloors,
+                                        walls = mesh.refinedWalls,
+                                        structures = mesh.refinedStructures,
+                                        pointCloud = mesh.pointCloud,
+                                        ambientIntensity = universalPose.ambientIntensity,
                                     )
-                                    viewModel.syncArchitecturalStructures(mesh.refinedStructures)
                                     viewModel.showToast("Malha refinada (${mesh.terrainType.labelPt} · ${mesh.globalRefinementPercent}%)")
                                 }
                             },
@@ -779,10 +775,11 @@ private fun ManualQuickLabelSheet(
     onPickCategory: (ObjectCategory) -> Unit,
 ) {
     val quickItems = listOf(
+        ObjectCategory.CORNER,
+        ObjectCategory.STAIRS,
         ObjectCategory.DOOR,
         ObjectCategory.WINDOW,
         ObjectCategory.LOW_WALL,
-        ObjectCategory.STAIRS,
         ObjectCategory.ROOF,
         ObjectCategory.FACADE,
     )
@@ -1083,25 +1080,13 @@ private fun UniversalCameraSensorLayer(
                                         refinementPercent = mesh.globalRefinementPercent,
                                         totalCells = mesh.totalMeshCells,
                                     )
-                                    if (mesh.refinedFloors.isNotEmpty() ||
-                                        mesh.refinedWalls.isNotEmpty() ||
-                                        mesh.pointCloud.isNotEmpty()
-                                    ) {
-                                        viewModel.applyRealSpatialSnapshot(
-                                            RealFrameSnapshot(
-                                                floors = mesh.refinedFloors,
-                                                walls = mesh.refinedWalls,
-                                                planeObjects = emptyList(),
-                                                pointCloudSamples = mesh.pointCloud,
-                                                ambientLight = AmbientLightData(p.ambientIntensity, "#FFFFFF"),
-                                                usedDepthApi = false,
-                                                trackingFloorY = 0f,
-                                            ),
-                                        )
-                                    }
-                                    if (mesh.refinedStructures.isNotEmpty()) {
-                                        viewModel.syncArchitecturalStructures(mesh.refinedStructures)
-                                    }
+                                    viewModel.applyAuthoritativeArchMesh(
+                                        floors = mesh.refinedFloors,
+                                        walls = mesh.refinedWalls,
+                                        structures = mesh.refinedStructures,
+                                        pointCloud = mesh.pointCloud,
+                                        ambientIntensity = p.ambientIntensity,
+                                    )
                                 }
                             }
                             upright.recycle()
@@ -1492,68 +1477,100 @@ private fun Live3DMeshOverlay(
 
     Canvas(modifier = modifier) {
         patches.forEach { p ->
-            val left = (p.boxNorm.left * size.width).coerceIn(6f, size.width - 28f)
-            val top = (p.boxNorm.top * size.height).coerceIn(108f, size.height - 150f)
-            val right = (p.boxNorm.right * size.width).coerceIn(left + 32f, size.width - 6f)
-            val bottom = (p.boxNorm.bottom * size.height).coerceIn(top + 32f, size.height - 105f)
-            val w = right - left
-            val h = bottom - top
-
-            // Progressive color & mesh density: draft cyan -> refining blue -> refined emerald!
             val meshCol = when {
+                p.structureTag == "QUINA" -> Color(0xFF38BDF8)
+                p.structureTag == "ESCADA" -> Color(0xFFA78BFA)
                 p.observationCount >= 7 -> AccentEmerald
                 p.observationCount >= 3 -> AccentBlue
                 else -> Color(0xFF06B6D4)
             }
-            val n = p.subdivisions.coerceIn(2, 4)
+            val n = p.subdivisions.coerceIn(2, 6)
             val fillAlpha = when {
                 p.observationCount >= 7 -> 0.13f
                 p.observationCount >= 3 -> 0.08f
                 else -> 0.04f
             }
             val lineAlpha = when {
-                p.observationCount >= 7 -> 0.68f
-                p.observationCount >= 3 -> 0.50f
-                else -> 0.36f
+                p.observationCount >= 7 -> 0.72f
+                p.observationCount >= 3 -> 0.54f
+                else -> 0.38f
             }
             val lineW = (if (p.observationCount >= 7) 1.5.dp else 1.dp).toPx()
 
-            // Tinted mesh fill
-            drawRect(meshCol.copy(alpha = fillAlpha), Offset(left, top), Size(w, h))
+            val tl: Offset
+            val tr: Offset
+            val br: Offset
+            val bl: Offset
+            if (p.quadNorm.size == 4) {
+                tl = Offset((p.quadNorm[0].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[0].second * size.height).coerceIn(96f, size.height - 96f))
+                tr = Offset((p.quadNorm[1].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[1].second * size.height).coerceIn(96f, size.height - 96f))
+                br = Offset((p.quadNorm[2].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[2].second * size.height).coerceIn(96f, size.height - 96f))
+                bl = Offset((p.quadNorm[3].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[3].second * size.height).coerceIn(96f, size.height - 96f))
+            } else {
+                val left = (p.boxNorm.left * size.width).coerceIn(6f, size.width - 28f)
+                val top = (p.boxNorm.top * size.height).coerceIn(108f, size.height - 150f)
+                val right = (p.boxNorm.right * size.width).coerceIn(left + 32f, size.width - 6f)
+                val bottom = (p.boxNorm.bottom * size.height).coerceIn(top + 32f, size.height - 105f)
+                tl = Offset(left, top); tr = Offset(right, top); br = Offset(right, bottom); bl = Offset(left, bottom)
+            }
 
-            // Triangulated wireframe 3D grid inside the detected architectural element
-            for (r in 0..n) {
-                val y = top + (h * r / n)
-                drawLine(meshCol.copy(alpha = lineAlpha), Offset(left, y), Offset(right, y), lineW)
+            fun bilerp(u: Float, v: Float): Offset {
+                val topPt = Offset(tl.x + (tr.x - tl.x) * u, tl.y + (tr.y - tl.y) * u)
+                val botPt = Offset(bl.x + (br.x - bl.x) * u, bl.y + (br.y - bl.y) * u)
+                return Offset(topPt.x + (botPt.x - topPt.x) * v, topPt.y + (botPt.y - topPt.y) * v)
             }
-            for (c in 0..n) {
-                val x = left + (w * c / n)
-                drawLine(meshCol.copy(alpha = lineAlpha), Offset(x, top), Offset(x, bottom), lineW)
+
+            val quadPath = Path().apply {
+                moveTo(tl.x, tl.y); lineTo(tr.x, tr.y); lineTo(br.x, br.y); lineTo(bl.x, bl.y); close()
             }
-            // Diagonal triangle ribs (authentic 3D mesh look!)
-            val diagAlpha = lineAlpha * 0.52f
-            for (r in 0 until n) {
-                val y0 = top + (h * r / n)
-                val y1 = top + (h * (r + 1) / n)
-                for (c in 0 until n) {
-                    val x0 = left + (w * c / n)
-                    val x1 = left + (w * (c + 1) / n)
-                    drawLine(meshCol.copy(alpha = diagAlpha), Offset(x0, y0), Offset(x1, y1), lineW * 0.7f)
-                }
-            }
-            // Refined vertex dots appear once structure locks (>= 3 frames)
-            if (p.observationCount >= 3) {
-                val vr = (if (p.observationCount >= 7) 2.6.dp else 1.8.dp).toPx()
+            drawPath(quadPath, meshCol.copy(alpha = fillAlpha))
+
+            if (p.structureTag == "QUINA") {
+                // Crisp vertical dihedral corner rib + two angled perspective wing edges
+                val topMid = bilerp(0.5f, 0f)
+                val botMid = bilerp(0.5f, 1f)
+                drawLine(meshCol.copy(alpha = 0.92f), topMid, botMid, strokeWidth = 2.6.dp.toPx())
+                drawLine(meshCol.copy(alpha = 0.55f), tl, topMid, strokeWidth = lineW)
+                drawLine(meshCol.copy(alpha = 0.55f), topMid, tr, strokeWidth = lineW)
+                drawLine(meshCol.copy(alpha = 0.55f), bl, botMid, strokeWidth = lineW)
+                drawLine(meshCol.copy(alpha = 0.55f), botMid, br, strokeWidth = lineW)
+                drawCircle(SurfaceWhite, 4.dp.toPx(), topMid)
+                drawCircle(meshCol, 2.8.dp.toPx(), topMid)
+                drawCircle(SurfaceWhite, 4.dp.toPx(), botMid)
+                drawCircle(meshCol, 2.8.dp.toPx(), botMid)
+            } else {
+                // Perspective bilinear-warped 3D wireframe + diagonal triangle ribs
+                val cols = if (p.structureTag == "ESCADA") 2 else n
                 for (r in 0..n) {
-                    val y = top + (h * r / n)
-                    for (c in 0..n) {
-                        val x = left + (w * c / n)
-                        drawCircle(meshCol.copy(alpha = 0.85f), vr, Offset(x, y))
+                    val v = r.toFloat() / n
+                    drawLine(meshCol.copy(alpha = lineAlpha), bilerp(0f, v), bilerp(1f, v), lineW)
+                }
+                for (c in 0..cols) {
+                    val u = c.toFloat() / cols
+                    drawLine(meshCol.copy(alpha = lineAlpha), bilerp(u, 0f), bilerp(u, 1f), lineW)
+                }
+                val diagAlpha = lineAlpha * 0.48f
+                for (r in 0 until n) {
+                    val v0 = r.toFloat() / n
+                    val v1 = (r + 1).toFloat() / n
+                    for (c in 0 until cols) {
+                        val u0 = c.toFloat() / cols
+                        val u1 = (c + 1).toFloat() / cols
+                        drawLine(meshCol.copy(alpha = diagAlpha), bilerp(u0, v0), bilerp(u1, v1), lineW * 0.7f)
+                    }
+                }
+                if (p.observationCount >= 3) {
+                    val vr = (if (p.observationCount >= 7) 2.5.dp else 1.8.dp).toPx()
+                    for (r in 0..n) {
+                        val v = r.toFloat() / n
+                        for (c in 0..cols) {
+                            val u = c.toFloat() / cols
+                            drawCircle(meshCol.copy(alpha = 0.85f), vr, bilerp(u, v))
+                        }
                     }
                 }
             }
 
-            // Crisp architectural label + refinement stage badge
             val stageTxt = when {
                 p.observationCount >= 7 -> "Refinado"
                 p.observationCount >= 3 -> "Refinando"
@@ -1563,8 +1580,10 @@ private fun Live3DMeshOverlay(
             val m = textMeasurer.measure(label, style = labelStyle)
             val pillW = m.size.width + 24f
             val pillH = m.size.height + 8f
-            val pillTop = (top - pillH - 4f).coerceAtLeast(106f)
-            val pillLeft = left.coerceIn(6f, (size.width - pillW - 6f).coerceAtLeast(6f))
+            val anchorX = min(tl.x, bl.x)
+            val anchorY = min(tl.y, tr.y)
+            val pillTop = (anchorY - pillH - 4f).coerceAtLeast(106f)
+            val pillLeft = anchorX.coerceIn(6f, (size.width - pillW - 6f).coerceAtLeast(6f))
             drawRoundRect(
                 color = InkPrimary.copy(alpha = 0.86f),
                 topLeft = Offset(pillLeft, pillTop),
@@ -1590,7 +1609,6 @@ private fun VideoContourOverlay(
             val y = hit.seamNormY * size.height
             if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
         }
-        // Soft glowing seam ribbon showing exactly where the AI detects floor -> wall in the video
         drawPath(
             path = path,
             color = AccentEmerald.copy(alpha = 0.72f),
@@ -1599,22 +1617,35 @@ private fun VideoContourOverlay(
         rayHits.forEach { hit ->
             val x = hit.normX * size.width
             val y = hit.seamNormY * size.height
-            val dotColor = if (hit.isOpenCorridor) AccentBlue else AccentEmerald
-            // Vertical depth guide tick down to floor base
-            drawLine(
-                color = dotColor.copy(alpha = 0.35f),
-                start = Offset(x, y),
-                end = Offset(x, (y + 28.dp.toPx()).coerceAtMost(size.height)),
-                strokeWidth = 1.2.dp.toPx(),
-            )
+            val dotColor = when {
+                hit.isCornerInflection -> Color(0xFF38BDF8)
+                hit.isOpenCorridor -> AccentBlue
+                else -> AccentEmerald
+            }
+            if (hit.isCornerInflection) {
+                // Vertical corner crease tick rising upward from seam corner
+                drawLine(
+                    color = dotColor.copy(alpha = 0.70f),
+                    start = Offset(x, (y - 65.dp.toPx()).coerceAtLeast(100f)),
+                    end = Offset(x, y),
+                    strokeWidth = 2.dp.toPx(),
+                )
+            } else {
+                drawLine(
+                    color = dotColor.copy(alpha = 0.35f),
+                    start = Offset(x, y),
+                    end = Offset(x, (y + 26.dp.toPx()).coerceAtMost(size.height)),
+                    strokeWidth = 1.2.dp.toPx(),
+                )
+            }
             drawCircle(
                 color = SurfaceWhite,
-                radius = 4.2.dp.toPx(),
+                radius = (if (hit.isCornerInflection) 5.2.dp else 4.dp).toPx(),
                 center = Offset(x, y),
             )
             drawCircle(
                 color = dotColor,
-                radius = 2.8.dp.toPx(),
+                radius = (if (hit.isCornerInflection) 3.4.dp else 2.6.dp).toPx(),
                 center = Offset(x, y),
             )
         }
@@ -1809,6 +1840,7 @@ private fun DrawScope.drawMiniPlan2D(
             ObjectCategory.STAIRS -> Color(0xFF7C3AED)
             ObjectCategory.ROOF -> Color(0xFFB45309)
             ObjectCategory.FACADE -> Color(0xFF0F172A)
+            ObjectCategory.CORNER -> Color(0xFF0EA5E9)
             else -> SpatialCatalog.parseColorHex(obj.dominantColorHex, WallOuter)
         }
         drawRect(color = col, topLeft = Offset(p.x - w / 2f, p.y - d / 2f), size = Size(w, d))
@@ -1893,6 +1925,7 @@ private fun DrawScope.drawMiniIsometric3D(
             ObjectCategory.STAIRS -> Color(0xFF7C3AED)
             ObjectCategory.ROOF -> Color(0xFFD97706)
             ObjectCategory.FACADE -> Color(0xFF334155)
+            ObjectCategory.CORNER -> Color(0xFF0EA5E9)
             else -> SpatialCatalog.parseColorHex(obj.dominantColorHex, AccentBlue)
         }
         val hw = obj.widthMeters / 2f

@@ -13,9 +13,7 @@ import com.example.model.SurfaceKind
 import com.example.model.TerrainType
 import java.io.File
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -28,16 +26,19 @@ import kotlin.math.tan
 /**
  * A live 2D-projected 3D wireframe mesh patch drawn right over the camera feed,
  * progressively subdivided & sharpened as the AI observes the same area across more frames.
+ * Includes optional perspective [quadNorm] vertices (4 corners: TL, TR, BR, BL) so walls,
+ * floors, corners (quinas), and stairs conform to real 3D camera perspective.
  */
 data class MeshPatchOverlay(
     val id: String,
     val labelPt: String,
     val boxNorm: RectF,
+    val quadNorm: List<Pair<Float, Float>> = emptyList(),
     val subdivisions: Int,          // 2 = draft, 3 = refining, 4 = high-precision mesh
     val observationCount: Int,
     val confidence: Float,
     val colorHex: String,
-    val structureTag: String,       // "PAREDE", "MURETA", "PISO", "TERRENO", "PORTA", "JANELA", "ESCADA", "TELHADO", "FACHADA"
+    val structureTag: String,       // "PAREDE", "QUINA", "MURETA", "PISO", "TERRENO", "PORTA", "JANELA", "ESCADA", "TELHADO", "FACHADA"
 )
 
 data class ArchMeshFrameResult(
@@ -50,6 +51,7 @@ data class ArchMeshFrameResult(
     val suggestions: List<LiveSceneSuggestion>,
     val meshPatches: List<MeshPatchOverlay>,
     val rayHits: List<VideoRayHit>,
+    val seamCorners: List<VideoSeamCorner>,
     val refinedFloors: List<CapturedPlaneSegment>,
     val refinedWalls: List<CapturedPlaneSegment>,
     val refinedStructures: List<ScannedObject3D>,
@@ -60,20 +62,18 @@ data class ArchMeshFrameResult(
 
 /**
  * Terrain-first, architecture-only, progressive 3D mesh reconstruction engine (100% offline).
- * Furniture/object detection is intentionally disabled so all compute focuses on:
- * 1. Identifying the terrain/environment type FIRST (Interno, Corredor, Externo/Terreno, Fachada/Prédio, Escada, Telhado).
- * 2. Detecting architectural geometry sharply: Parede, Mureta, Porta, Janela, Escada, Telhado, Prédio/Fachada, Piso/Terreno.
- * 3. Drawing a progressive triangulated 3D mesh that REFINES continuously the longer the camera views each surface
- *    (running weighted average of position, height, color, and confidence across frames).
+ * Furniture/object detection is disabled so compute focuses 100% on:
+ * 1. Terrain/environment classification: Garagem, Corredor, Área com Escada, Ambiente Interno, Externo/Terreno, Fachada/Prédio, Telhado.
+ * 2. Architectural geometry: Quinas (corners), Degraus/Escadas, Paredes, Muretas, Portas/Portões, Janelas, Telhados, Prédios.
+ * 3. True progressive convergence: fuses nearby coplanar segments instead of duplicating parallel walls,
+ *    requires multi-frame confirmation before locking 3D geometry, and prunes transient ghosts so
+ *    reprocessing continuously sharpens and cleans the 3D model.
  */
 class ArchitecturalMeshEngine {
 
     private val videoMapper = VideoSpatialMapper()
 
-    // Rolling terrain votes for rock-solid Stage-1 classification
     private val terrainHistory = ArrayDeque<TerrainType>()
-
-    // Progressive spatial accumulators keyed by world grid bin
     private val floorAccum = LinkedHashMap<String, PlaneAccumulator>()
     private val wallAccum = LinkedHashMap<String, PlaneAccumulator>()
     private val structAccum = LinkedHashMap<String, StructAccumulator>()
@@ -103,7 +103,6 @@ class ArchitecturalMeshEngine {
         texturesDir: File?,
         nowMs: Long,
     ): ArchMeshFrameResult {
-        // Run low-level video-to-3D raycasting + optical-flow motion pulse
         val base3D = videoMapper.processFrame(
             bitmap = bitmap,
             camX = camX,
@@ -118,7 +117,6 @@ class ArchitecturalMeshEngine {
             nowMs = nowMs,
         )
 
-        // Downsample once to 72x96 for high-precision architectural edge & periodicity detection
         val gw = GRID_W
         val gh = GRID_H
         val small = Bitmap.createScaledBitmap(bitmap, gw, gh, true)
@@ -163,11 +161,10 @@ class ArchitecturalMeshEngine {
                 gradX[i] = gx
                 gradY[i] = gy
                 edgeMag[i] = (gx + gy).coerceAtMost(1f)
-                // Diagonal energy highlights pitched roofs & stair railings cleanly
                 if (gx > 0.032f && gy > 0.032f && abs(gx - gy) < 0.08f) {
                     diagEdge[i] = (gx + gy) * 0.5f
                 }
-                if (y in (gh * 0.10f).toInt()..(gh * 0.88f).toInt()) colVertEdge[x] += gx
+                if (y in (gh * 0.10f).toInt()..(gh * 0.86f).toInt()) colVertEdge[x] += gx
                 if (x in (gw * 0.08f).toInt()..(gw * 0.92f).toInt()) rowHorizEdge[y] += gy
             }
         }
@@ -181,26 +178,34 @@ class ArchitecturalMeshEngine {
         // ─────────────────────────────────────────────────────────────────────
         val skyRatio = computeSkyRatio(rArr, gArr, bArr, luma, edgeMag, gw, gh)
         val hasOutdoorGround = isOutdoorGround(lowerBand)
-        val roofCandidate = detectRoof(rArr, gArr, bArr, luma, diagEdge, rowHorizEdge, gw, gh, skyRatio, pitchDegrees)
-        val stairsCandidate = detectStairs(rArr, gArr, bArr, luma, gradY, rowHorizEdge, gw, gh, pitchDegrees)
+        val roofCandidate = detectRoof(rArr, gArr, bArr, luma, diagEdge, gw, gh, skyRatio, pitchDegrees)
+        val stairsResult = detectStepsAndStairs(rArr, gArr, bArr, luma, gradY, rowHorizEdge, gw, gh, pitchDegrees)
+        val garageSignal = detectGarageSignal(rArr, gArr, bArr, luma, gradY, rowHorizEdge, gw, gh, lowerBand, midBand, upperBand, base3D.rayHits, skyRatio)
         val windows = detectWindowsMulti(rArr, gArr, bArr, luma, gradX, gradY, gw, gh, midBand.meanLuma, zoomRatio)
-        val lowWallCandidate = detectLowWallMureta(rArr, gArr, bArr, luma, gradY, rowHorizEdge, gw, gh, lowerBand, upperBand, skyRatio, pitchDegrees)
+        val lowWallCandidate = detectLowWallMureta(rArr, gArr, bArr, luma, gradY, rowHorizEdge, gw, gh, skyRatio, pitchDegrees)
         val doorCandidate = detectDoorSharp(rArr, gArr, bArr, luma, gradX, gradY, colVertEdge, gw, gh, midBand, zoomRatio)
+        val corners = detectCornersQuinas(
+            rArr = rArr, gArr = gArr, bArr = bArr, luma = luma,
+            gradX = gradX, colVertEdge = colVertEdge, gw = gw, gh = gh,
+            seamCorners = base3D.seamCorners, rayHits = base3D.rayHits,
+        )
 
         val facadeCandidate = if ((skyRatio > 0.08f || hasOutdoorGround || windows.size >= 2) && windows.size >= 2) {
             buildFacadeFromWindows(windows, rArr, gArr, bArr, luma, gw, gh)
         } else null
 
-        val leftOpen = base3D.rayHits.take(2).any { it.isOpenCorridor || it.distanceMeters > 2.5f }
-        val centerOpen = base3D.rayHits.drop(2).take(3).any { it.isOpenCorridor || it.distanceMeters > 2.6f }
-        val rightOpen = base3D.rayHits.takeLast(2).any { it.isOpenCorridor || it.distanceMeters > 2.5f }
+        val leftOpen = base3D.rayHits.take(3).any { it.isOpenCorridor || it.distanceMeters > 2.4f }
+        val centerOpen = base3D.rayHits.drop(3).take(5).any { it.isOpenCorridor || it.distanceMeters > 2.4f }
+        val rightOpen = base3D.rayHits.takeLast(3).any { it.isOpenCorridor || it.distanceMeters > 2.4f }
+        val hasLTurnCorridor = base3D.seamCorners.any { it.kind == "L_CURVA" }
 
         val frameTerrain = when {
-            stairsCandidate != null && stairsCandidate.confidence >= 0.56f -> TerrainType.STAIRWELL
+            stairsResult != null && stairsResult.stepCount >= 3 && stairsResult.suggestion.confidence >= 0.56f -> TerrainType.STAIRWELL
             facadeCandidate != null -> TerrainType.BUILDING_FACADE
             roofCandidate != null && skyRatio > 0.08f -> TerrainType.ROOF_TERRACE
-            skyRatio > 0.14f || (hasOutdoorGround && skyRatio > 0.05f) -> TerrainType.OUTDOOR_TERRAIN
-            centerOpen && (!leftOpen || !rightOpen) -> TerrainType.CORRIDOR
+            garageSignal.isGarage -> TerrainType.GARAGE
+            base3D.corridorSignal >= 0.45f || (centerOpen && (!leftOpen || !rightOpen)) || hasLTurnCorridor -> TerrainType.CORRIDOR
+            skyRatio > 0.16f || (hasOutdoorGround && skyRatio > 0.06f) -> TerrainType.OUTDOOR_TERRAIN
             else -> TerrainType.INDOOR_ROOM
         }
         terrainHistory.addLast(frameTerrain)
@@ -211,7 +216,7 @@ class ArchitecturalMeshEngine {
         val terrainConfidence = ((dominantTerrain?.value ?: 1).toFloat() / terrainHistory.size.coerceAtLeast(1)).coerceIn(0.35f, 0.99f)
 
         // ─────────────────────────────────────────────────────────────────────
-        // STAGE 2: Architectural Suggestions + Progressive 3D Mesh Patches
+        // STAGE 2: Architectural Suggestions + Perspective 3D Wireframe Patches
         // ─────────────────────────────────────────────────────────────────────
         val suggestions = mutableListOf<LiveSceneSuggestion>()
         val rawPatches = mutableListOf<MeshPatchOverlay>()
@@ -227,53 +232,109 @@ class ArchitecturalMeshEngine {
             return v
         }
 
-        // Ground / Floor / Outdoor Terrain
+        // Ground / Floor / Concrete Garage Slab / Outdoor Terrain (trapezoidal perspective mesh aligned with rayHits!)
         val isOutdoor = terrainType == TerrainType.OUTDOOR_TERRAIN ||
             terrainType == TerrainType.BUILDING_FACADE ||
             terrainType == TerrainType.ROOF_TERRACE
-        if (pitchDegrees < 22f) {
-            val floorTop = (base3D.rayHits.map { it.seamNormY }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0.62f)
-                .coerceIn(0.46f, 0.78f)
-            val fBox = RectF(0.06f, floorTop, 0.94f, 0.95f)
+        if (pitchDegrees < 24f) {
+            val leftSeamY = (base3D.rayHits.take(3).map { it.seamNormY }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0.62f).coerceIn(0.38f, 0.80f)
+            val rightSeamY = (base3D.rayHits.takeLast(3).map { it.seamNormY }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0.62f).coerceIn(0.38f, 0.80f)
+            val floorTop = min(leftSeamY, rightSeamY)
+            val fBox = RectF(0.05f, floorTop, 0.95f, 0.95f)
+            val fQuad = listOf(
+                0.16f to leftSeamY,
+                0.84f to rightSeamY,
+                0.96f to 0.95f,
+                0.04f to 0.95f,
+            )
             val fTag = if (isOutdoor) "TERRENO" else "PISO"
-            val fLabel = if (isOutdoor) "Terreno" else "Piso"
-            val fKey = "patch_${fTag}_${(camX / 1.5f).roundToInt()}_${(camZ / 1.5f).roundToInt()}"
+            val fLabel = when {
+                isOutdoor -> "Terreno"
+                terrainType == TerrainType.GARAGE -> "Piso Garagem"
+                else -> "Piso"
+            }
+            val fKey = "patch_${fTag}_${(camX / 1.8f).roundToInt()}_${(camZ / 1.8f).roundToInt()}"
             val obs = bumpObs(fKey)
             val conf = progressiveConfidence(obs, 0.56f)
             suggestions += LiveSceneSuggestion(
                 id = fKey, labelPt = fLabel, category = ObjectCategory.UNKNOWN, surfaceKind = SurfaceKind.FLOOR,
                 confidence = conf, boxNorm = fBox, dominantColorHex = lowerBand.hex, secondaryColorHex = lowerBand.darkHex,
-                roughness = if (isOutdoor) 0.88f else 0.65f, stabilityFrames = obs,
+                roughness = if (isOutdoor) 0.88f else 0.68f, stabilityFrames = obs,
             )
             rawPatches += MeshPatchOverlay(
-                id = fKey, labelPt = fLabel, boxNorm = fBox, subdivisions = subdivisionsFor(obs),
+                id = fKey, labelPt = fLabel, boxNorm = fBox, quadNorm = fQuad, subdivisions = subdivisionsFor(obs),
                 observationCount = obs, confidence = conf, colorHex = lowerBand.hex, structureTag = fTag,
             )
         }
 
-        // Parede (vertical structure above floor seam when NOT completely dominated by sky or low wall)
-        if (pitchDegrees in -26f..34f && skyRatio < 0.68f && lowWallCandidate == null && facadeCandidate == null) {
-            val wBottom = (base3D.rayHits.map { it.seamNormY }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0.56f)
-                .coerceIn(0.40f, 0.72f)
-            val wBox = RectF(0.06f, 0.12f, 0.94f, wBottom)
+        // Wall perspective mesh directly conforming to the detected rayHits floor-wall seam!
+        if (pitchDegrees in -26f..34f && skyRatio < 0.66f && lowWallCandidate == null && facadeCandidate == null) {
+            val wallHits = base3D.rayHits.filter { !it.isOpenCorridor }
+            val leftW = wallHits.firstOrNull() ?: base3D.rayHits.firstOrNull()
+            val rightW = wallHits.lastOrNull() ?: base3D.rayHits.lastOrNull()
+            val bLY = (leftW?.seamNormY ?: 0.58f).coerceIn(0.34f, 0.78f)
+            val bRY = (rightW?.seamNormY ?: 0.58f).coerceIn(0.34f, 0.78f)
+            val tLY = (bLY - 0.36f).coerceIn(0.08f, bLY - 0.14f)
+            val tRY = (bRY - 0.36f).coerceIn(0.08f, bRY - 0.14f)
+            val lx = (leftW?.normX ?: 0.08f).coerceIn(0.04f, 0.35f)
+            val rx = (rightW?.normX ?: 0.92f).coerceIn(0.65f, 0.96f)
+            val wBox = RectF(lx, min(tLY, tRY), rx, max(bLY, bRY))
+            val wQuad = listOf(lx to tLY, rx to tRY, rx to bRY, lx to bLY)
             val cardinal = Object3DTracker.snapToCardinal(yawDegrees).side
-            val wKey = "patch_PAREDE_${cardinal}_${(camX / 1.2f).roundToInt()}_${(camZ / 1.2f).roundToInt()}"
+            val wKey = "patch_PAREDE_${cardinal}_${(camX / 1.4f).roundToInt()}_${(camZ / 1.4f).roundToInt()}"
             val obs = bumpObs(wKey)
-            val conf = progressiveConfidence(obs, 0.52f)
+            val conf = progressiveConfidence(obs, 0.54f)
             suggestions += LiveSceneSuggestion(
                 id = wKey, labelPt = "Parede", category = ObjectCategory.UNKNOWN, surfaceKind = SurfaceKind.WALL,
                 confidence = conf, boxNorm = wBox, dominantColorHex = midBand.hex, secondaryColorHex = midBand.darkHex,
                 roughness = 0.78f, stabilityFrames = obs,
             )
             rawPatches += MeshPatchOverlay(
-                id = wKey, labelPt = "Parede", boxNorm = wBox, subdivisions = subdivisionsFor(obs),
+                id = wKey, labelPt = "Parede", boxNorm = wBox, quadNorm = wQuad, subdivisions = subdivisionsFor(obs),
                 observationCount = obs, confidence = conf, colorHex = midBand.hex, structureTag = "PAREDE",
             )
         }
 
+        // Quinas (Dihedral Wall / Building Corners)
+        corners.forEachIndexed { idx, cn ->
+            val yawBin = ((yawDegrees + (cn.boxNorm.centerX() - 0.5f) * fovH) / 30f).roundToInt()
+            val key = "qn_${(camX / 1.4f).roundToInt()}_${(camZ / 1.4f).roundToInt()}_$yawBin"
+            val obs = bumpObs(key)
+            val conf = progressiveConfidence(obs, cn.confidence)
+            suggestions += cn.copy(id = "${key}_$idx", confidence = conf, stabilityFrames = obs)
+            val cx = cn.boxNorm.centerX()
+            val topY = cn.boxNorm.top
+            val botY = cn.boxNorm.bottom
+            // Wing perspective quad centered along the vertical corner crease
+            val wingSpread = 0.08f
+            val wingLift = 0.03f
+            val qQuad = listOf(
+                (cx - wingSpread).coerceIn(0.02f, 0.98f) to (topY - wingLift).coerceIn(0.04f, 0.8f),
+                (cx + wingSpread).coerceIn(0.02f, 0.98f) to (topY - wingLift).coerceIn(0.04f, 0.8f),
+                (cx + wingSpread).coerceIn(0.02f, 0.98f) to (botY + wingLift).coerceIn(0.2f, 0.94f),
+                (cx - wingSpread).coerceIn(0.02f, 0.98f) to (botY + wingLift).coerceIn(0.2f, 0.94f),
+            )
+            rawPatches += MeshPatchOverlay(
+                id = "${key}_$idx", labelPt = "Quina", boxNorm = cn.boxNorm, quadNorm = qQuad,
+                subdivisions = subdivisionsFor(obs), observationCount = obs, confidence = conf,
+                colorHex = cn.dominantColorHex, structureTag = "QUINA",
+            )
+            if (obs >= 2) {
+                val cornerRay = base3D.rayHits.minByOrNull { abs(it.normX - cx) }
+                val estDist = cornerRay?.distanceMeters?.takeIf { !cornerRay.isOpenCorridor }?.coerceIn(0.8f, 3.8f) ?: 2.15f
+                upsertStructure(
+                    key = key, cat = ObjectCategory.CORNER, boxNorm = cn.boxNorm,
+                    camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                    tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = estDist, yFloor = 0f,
+                    colorHex = cn.dominantColorHex, secHex = cn.secondaryColorHex,
+                    rough = 0.78f, conf = conf, roomName = activeRoom, nowMs = nowMs,
+                )
+            }
+        }
+
         // Mureta (Low wall / parapet)
         lowWallCandidate?.let { lw ->
-            val key = "lw_${(camX / 1.4f).roundToInt()}_${(camZ / 1.4f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}"
+            val key = "lw_${(camX / 1.5f).roundToInt()}_${(camZ / 1.5f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}"
             val obs = bumpObs(key)
             val conf = progressiveConfidence(obs, lw.confidence)
             suggestions += lw.copy(id = key, confidence = conf, stabilityFrames = obs)
@@ -283,30 +344,63 @@ class ArchitecturalMeshEngine {
             )
             upsertStructure(
                 key = key, cat = ObjectCategory.LOW_WALL, boxNorm = lw.boxNorm,
-                camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                estDist = 2.15f, yFloor = 0f, colorHex = lw.dominantColorHex, secHex = lw.secondaryColorHex,
-                rough = 0.80f, conf = conf, roomName = activeRoom,
+                camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 2.15f, yFloor = 0f,
+                colorHex = lw.dominantColorHex, secHex = lw.secondaryColorHex,
+                rough = 0.80f, conf = conf, roomName = activeRoom, nowMs = nowMs,
             )
         }
 
-        // Escada (Stairs)
-        stairsCandidate?.let { st ->
-            val key = "st_${(camX / 1.5f).roundToInt()}_${(camZ / 1.5f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}"
+        // Degraus & Escadas (supports 2+ steps!)
+        stairsResult?.let { sr ->
+            val st = sr.suggestion
+            val key = "st_${(camX / 1.6f).roundToInt()}_${(camZ / 1.6f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}"
             val obs = bumpObs(key)
             val conf = progressiveConfidence(obs, st.confidence)
-            suggestions += st.copy(id = key, confidence = conf, stabilityFrames = obs)
-            rawPatches += MeshPatchOverlay(
-                id = key, labelPt = "Escada", boxNorm = st.boxNorm, subdivisions = subdivisionsFor(obs),
-                observationCount = obs, confidence = conf, colorHex = st.dominantColorHex, structureTag = "ESCADA",
+            val label = if (sr.stepCount <= 3) "Degraus (${sr.stepCount})" else "Escada (${sr.stepCount})"
+            suggestions += st.copy(id = key, labelPt = label, confidence = conf, stabilityFrames = obs)
+            val sQuad = listOf(
+                (st.boxNorm.left + 0.08f) to st.boxNorm.top,
+                (st.boxNorm.right - 0.08f) to st.boxNorm.top,
+                st.boxNorm.right to st.boxNorm.bottom,
+                st.boxNorm.left to st.boxNorm.bottom,
             )
+            rawPatches += MeshPatchOverlay(
+                id = key, labelPt = label, boxNorm = st.boxNorm, quadNorm = sQuad,
+                subdivisions = sr.stepCount.coerceIn(2, 6), observationCount = obs,
+                confidence = conf, colorHex = st.dominantColorHex, structureTag = "ESCADA",
+            )
+            val stepHeightM = (sr.stepCount * 0.18f).coerceIn(0.24f, 3.20f)
             upsertStructure(
                 key = key, cat = ObjectCategory.STAIRS, boxNorm = st.boxNorm,
-                camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                estDist = 2.35f, yFloor = 0f, colorHex = st.dominantColorHex, secHex = st.secondaryColorHex,
-                rough = 0.74f, conf = conf, roomName = activeRoom,
+                camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 2.25f, yFloor = 0f,
+                colorHex = st.dominantColorHex, secHex = st.secondaryColorHex,
+                rough = 0.74f, conf = conf, roomName = activeRoom, nowMs = nowMs,
+                overrideHeightMeters = stepHeightM,
             )
+        }
+
+        // Portão de Garagem (when slatted garage gate is observed)
+        garageSignal.gateSuggestion?.let { gs ->
+            val key = "gar_${(camX / 2.0f).roundToInt()}_${(camZ / 2.0f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}"
+            val obs = bumpObs(key)
+            val conf = progressiveConfidence(obs, gs.confidence)
+            suggestions += gs.copy(id = key, confidence = conf, stabilityFrames = obs)
+            rawPatches += MeshPatchOverlay(
+                id = key, labelPt = "Portão Garagem", boxNorm = gs.boxNorm, subdivisions = subdivisionsFor(obs),
+                observationCount = obs, confidence = conf, colorHex = gs.dominantColorHex, structureTag = "PORTA",
+            )
+            if (obs >= 2) {
+                upsertStructure(
+                    key = key, cat = ObjectCategory.DOOR, boxNorm = gs.boxNorm,
+                    camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                    tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 2.70f, yFloor = 0f,
+                    colorHex = gs.dominantColorHex, secHex = gs.secondaryColorHex,
+                    rough = 0.55f, conf = conf, roomName = activeRoom, nowMs = nowMs,
+                    overrideWidthMeters = 2.65f, overrideHeightMeters = 2.20f,
+                )
+            }
         }
 
         // Telhado (Roof)
@@ -321,36 +415,38 @@ class ArchitecturalMeshEngine {
             )
             upsertStructure(
                 key = key, cat = ObjectCategory.ROOF, boxNorm = rf.boxNorm,
-                camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                estDist = 3.20f, yFloor = 2.45f, colorHex = rf.dominantColorHex, secHex = rf.secondaryColorHex,
-                rough = 0.72f, conf = conf, roomName = activeRoom,
+                camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 3.20f, yFloor = 2.45f,
+                colorHex = rf.dominantColorHex, secHex = rf.secondaryColorHex,
+                rough = 0.72f, conf = conf, roomName = activeRoom, nowMs = nowMs,
             )
         }
 
         // Porta (Door)
-        doorCandidate?.let { dr ->
-            val cxBin = ((dr.boxNorm.centerX() - 0.5f) * 3f).roundToInt()
-            val key = "dr_${(camX / 1.5f).roundToInt()}_${(camZ / 1.5f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}_$cxBin"
-            val obs = bumpObs(key)
-            val conf = progressiveConfidence(obs, dr.confidence)
-            suggestions += dr.copy(id = key, confidence = conf, stabilityFrames = obs)
-            rawPatches += MeshPatchOverlay(
-                id = key, labelPt = "Porta", boxNorm = dr.boxNorm, subdivisions = subdivisionsFor(obs),
-                observationCount = obs, confidence = conf, colorHex = dr.dominantColorHex, structureTag = "PORTA",
-            )
-            if (obs >= 2) {
-                upsertStructure(
-                    key = key, cat = ObjectCategory.DOOR, boxNorm = dr.boxNorm,
-                    camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                    fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                    estDist = 2.10f, yFloor = 0f, colorHex = dr.dominantColorHex, secHex = dr.secondaryColorHex,
-                    rough = dr.roughness, conf = conf, roomName = activeRoom,
+        if (garageSignal.gateSuggestion == null) {
+            doorCandidate?.let { dr ->
+                val cxBin = ((dr.boxNorm.centerX() - 0.5f) * 3f).roundToInt()
+                val key = "dr_${(camX / 1.5f).roundToInt()}_${(camZ / 1.5f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}_$cxBin"
+                val obs = bumpObs(key)
+                val conf = progressiveConfidence(obs, dr.confidence)
+                suggestions += dr.copy(id = key, confidence = conf, stabilityFrames = obs)
+                rawPatches += MeshPatchOverlay(
+                    id = key, labelPt = "Porta", boxNorm = dr.boxNorm, subdivisions = subdivisionsFor(obs),
+                    observationCount = obs, confidence = conf, colorHex = dr.dominantColorHex, structureTag = "PORTA",
                 )
+                if (obs >= 2) {
+                    upsertStructure(
+                        key = key, cat = ObjectCategory.DOOR, boxNorm = dr.boxNorm,
+                        camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                        tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 2.10f, yFloor = 0f,
+                        colorHex = dr.dominantColorHex, secHex = dr.secondaryColorHex,
+                        rough = dr.roughness, conf = conf, roomName = activeRoom, nowMs = nowMs,
+                    )
+                }
             }
         }
 
-        // Janelas (multi-window support!)
+        // Janelas
         windows.forEachIndexed { idx, win ->
             val cxBin = ((win.boxNorm.centerX() - 0.5f) * 4f).roundToInt()
             val key = "wn_${(camX / 1.8f).roundToInt()}_${(camZ / 1.8f).roundToInt()}_${Object3DTracker.snapToCardinal(yawDegrees).side}_$cxBin"
@@ -364,10 +460,10 @@ class ArchitecturalMeshEngine {
             if (obs >= 2) {
                 upsertStructure(
                     key = key, cat = ObjectCategory.WINDOW, boxNorm = win.boxNorm,
-                    camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                    fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                    estDist = 2.40f, yFloor = 1.05f, colorHex = win.dominantColorHex, secHex = win.secondaryColorHex,
-                    rough = 0.20f, conf = conf, roomName = activeRoom,
+                    camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                    tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 2.40f, yFloor = 1.05f,
+                    colorHex = win.dominantColorHex, secHex = win.secondaryColorHex,
+                    rough = 0.20f, conf = conf, roomName = activeRoom, nowMs = nowMs,
                 )
             }
         }
@@ -385,25 +481,26 @@ class ArchitecturalMeshEngine {
             )
             upsertStructure(
                 key = key, cat = ObjectCategory.FACADE, boxNorm = fc.boxNorm,
-                camX = camX, camY = camY, camZ = camZ, yawDeg = yawDegrees, pitchDeg = pitchDegrees,
-                fovH = fovH, fovV = fovV, tanHalfH = tanHalfH, tanHalfV = tanHalfV,
-                estDist = 4.20f, yFloor = 0f, colorHex = fc.dominantColorHex, secHex = fc.secondaryColorHex,
-                rough = 0.82f, conf = conf, roomName = activeRoom,
+                camX = camX, camZ = camZ, yawDeg = yawDegrees, fovH = fovH,
+                tanHalfH = tanHalfH, tanHalfV = tanHalfV, estDist = 4.20f, yFloor = 0f,
+                colorHex = fc.dominantColorHex, secHex = fc.secondaryColorHex,
+                rough = 0.82f, conf = conf, roomName = activeRoom, nowMs = nowMs,
             )
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // STAGE 3: Progressively Refine Spatial Floor & Wall Mesh Accumulators
+        // STAGE 3: Progressive Spatial Fusion + Ghost Pruning (Strictly Converges!)
         // ─────────────────────────────────────────────────────────────────────
         val floorTag = if (isOutdoor) "TERRENO" else "PISO"
         base3D.floorTiles.forEach { tile ->
             val prev = floorAccum[tile.id]
             if (prev == null) {
-                floorAccum[tile.id] = PlaneAccumulator.from(tile, floorTag, initialConf = 0.42f)
+                floorAccum[tile.id] = PlaneAccumulator.from(tile, floorTag, initialConf = 0.44f, nowMs = nowMs)
             } else {
-                prev.refine(tile, tag = floorTag)
+                prev.refine(tile, tag = floorTag, nowMs = nowMs, clampShift = false)
             }
         }
+
         base3D.wallSegments.forEach { wall ->
             val wallTag = when {
                 lowWallCandidate != null -> "MURETA"
@@ -411,19 +508,29 @@ class ArchitecturalMeshEngine {
                 else -> "PAREDE"
             }
             val adjusted = if (wallTag == "MURETA") wall.copy(heightMeters = 1.05f, centerY = 0.525f) else wall
-            val prev = wallAccum[wall.id]
-            if (prev == null) {
-                wallAccum[wall.id] = PlaneAccumulator.from(adjusted, wallTag, initialConf = 0.36f)
+            // Spatially fuse into any nearby coplanar wall instead of creating double/triple phantom walls!
+            val match = wallAccum[wall.id] ?: findCoplanarWallAccumulator(adjusted)
+            if (match == null) {
+                wallAccum[wall.id] = PlaneAccumulator.from(adjusted, wallTag, initialConf = 0.36f, nowMs = nowMs)
             } else {
-                prev.refine(adjusted, tag = wallTag)
+                match.refine(adjusted, tag = wallTag, nowMs = nowMs, clampShift = true)
             }
         }
 
-        // Smooth wireframe patch boxes using EMA so the 3D overlay glides instead of flickering
+        // Prune stale single-frame ghost walls & unconfirmed structures (> 4.5s unseen)
+        pruneUnconfirmedAccumulators(nowMs)
+
+        // Smooth wireframe patch boxes + perspective quads using EMA so overlay glides cleanly
         val smoothedPatches = rawPatches.map { p ->
-            val prev = prevPatches.firstOrNull { it.structureTag == p.structureTag && iou(it.boxNorm, p.boxNorm) > 0.25f }
+            val prev = prevPatches.firstOrNull { it.structureTag == p.structureTag && iou(it.boxNorm, p.boxNorm) > 0.22f }
             if (prev != null) {
-                val a = 0.42f
+                val a = 0.40f
+                val smoothedQuad = if (p.quadNorm.size == 4 && prev.quadNorm.size == 4) {
+                    p.quadNorm.indices.map { i ->
+                        (prev.quadNorm[i].first * (1f - a) + p.quadNorm[i].first * a) to
+                            (prev.quadNorm[i].second * (1f - a) + p.quadNorm[i].second * a)
+                    }
+                } else p.quadNorm
                 p.copy(
                     boxNorm = RectF(
                         prev.boxNorm.left * (1f - a) + p.boxNorm.left * a,
@@ -431,17 +538,23 @@ class ArchitecturalMeshEngine {
                         prev.boxNorm.right * (1f - a) + p.boxNorm.right * a,
                         prev.boxNorm.bottom * (1f - a) + p.boxNorm.bottom * a,
                     ),
+                    quadNorm = smoothedQuad,
                 )
             } else p
         }
         prevPatches.clear()
         prevPatches.addAll(smoothedPatches)
 
-        val avgWallConf = wallAccum.values.map { it.confidence }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0f
+        // Only export confirmed walls (>= 2 obs) and confirmed structures (>= 2 obs) to the 2D/3D model!
+        val confirmedWalls = wallAccum.values.filter { it.obsCount >= 2 }.map { it.toSegment() }
+        val confirmedFloors = floorAccum.values.map { it.toSegment() }
+        val confirmedStructs = structAccum.values.filter { it.obsCount >= 2 }.map { it.toObject3D() }
+
+        val avgWallConf = wallAccum.values.filter { it.obsCount >= 2 }.map { it.confidence }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0f
         val avgFloorConf = floorAccum.values.map { it.confidence }.average().takeIf { !it.isNaN() }?.toFloat() ?: 0f
         val globalRefinement = ((avgWallConf * 0.6f + avgFloorConf * 0.4f) * 100f).roundToInt().coerceIn(0, 100)
-        val totalCells = floorAccum.size + wallAccum.size + structAccum.size
-        val buildings = structAccum.values.count { it.category == ObjectCategory.FACADE }
+        val totalCells = confirmedFloors.size + confirmedWalls.size + confirmedStructs.size
+        val buildings = confirmedStructs.count { it.category == ObjectCategory.FACADE }
 
         val hint = buildString {
             append(terrainType.labelPt)
@@ -456,18 +569,320 @@ class ArchitecturalMeshEngine {
             globalRefinementPercent = globalRefinement,
             totalMeshCells = totalCells,
             suggestions = suggestions.sortedByDescending { it.confidence }.take(6),
-            meshPatches = smoothedPatches.take(7),
+            meshPatches = smoothedPatches.take(8),
             rayHits = base3D.rayHits,
-            refinedFloors = floorAccum.values.map { it.toSegment() },
-            refinedWalls = wallAccum.values.map { it.toSegment() },
-            refinedStructures = structAccum.values.map { it.toObject3D() },
+            seamCorners = base3D.seamCorners,
+            refinedFloors = confirmedFloors,
+            refinedWalls = confirmedWalls,
+            refinedStructures = confirmedStructs,
             pointCloud = base3D.pointCloud,
             visualForwardMeters = base3D.visualForwardMeters,
             sceneHintPt = hint,
         )
     }
 
+    /**
+     * Finds an existing coplanar wall segment with the same orientation within 0.65m perpendicular
+     * and overlapping/adjacent along its axis so moving the camera FUSES & REFINES walls cleanly
+     * instead of stacking duplicate parallel walls.
+     */
+    private fun findCoplanarWallAccumulator(candidate: CapturedPlaneSegment): PlaneAccumulator? {
+        val candHoriz = candidate.rotationYDegrees < 45f || candidate.rotationYDegrees > 135f
+        var best: PlaneAccumulator? = null
+        var bestScore = Float.MAX_VALUE
+        for (acc in wallAccum.values) {
+            val accHoriz = acc.rotY < 45f || acc.rotY > 135f
+            if (accHoriz != candHoriz) continue
+
+            val perpDist = if (candHoriz) abs(acc.cz - candidate.centerZ) else abs(acc.cx - candidate.centerX)
+            if (perpDist > 0.65f) continue
+
+            val alongDist = if (candHoriz) abs(acc.cx - candidate.centerX) else abs(acc.cz - candidate.centerZ)
+            val maxAlongGap = (acc.w + candidate.widthMeters) * 0.5f + 0.42f
+            if (alongDist > maxAlongGap) continue
+
+            val score = perpDist + alongDist * 0.25f
+            if (score < bestScore) {
+                bestScore = score
+                best = acc
+            }
+        }
+        return best
+    }
+
+    private fun pruneUnconfirmedAccumulators(nowMs: Long) {
+        val wallIt = wallAccum.entries.iterator()
+        while (wallIt.hasNext()) {
+            val e = wallIt.next()
+            if (e.value.obsCount == 1 && nowMs - e.value.lastSeenMs > 4200L) {
+                wallIt.remove()
+            }
+        }
+        val structIt = structAccum.entries.iterator()
+        while (structIt.hasNext()) {
+            val e = structIt.next()
+            if (e.value.obsCount == 1 && nowMs - e.value.lastSeenMs > 4800L) {
+                structIt.remove()
+            }
+        }
+    }
+
     // ─── High-Precision Architectural Detectors ────────────────────────────────
+
+    /**
+     * Detects vertical dihedral corners ("Quinas") where two walls or exterior building faces meet:
+     * Combines strong continuous vertical column gradient peaks + left-vs-right face shading contrast
+     * + cross-validation with VideoSpatialMapper seam corner vertices.
+     */
+    private fun detectCornersQuinas(
+        rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
+        gradX: FloatArray, colVertEdge: FloatArray, gw: Int, gh: Int,
+        seamCorners: List<VideoSeamCorner>, rayHits: List<VideoRayHit>,
+    ): List<LiveSceneSuggestion> {
+        val xMin = (gw * 0.12f).toInt()
+        val xMax = (gw * 0.88f).toInt()
+        val avgEdge = colVertEdge.slice(xMin..xMax).average().toFloat().coerceAtLeast(0.01f)
+
+        val peaks = mutableListOf<Int>()
+        for (x in xMin + 2..xMax - 2) {
+            val v = colVertEdge[x]
+            if (v > avgEdge * 1.48f && v >= colVertEdge[x - 1] && v >= colVertEdge[x + 1] &&
+                v >= colVertEdge[x - 2] && v >= colVertEdge[x + 2]
+            ) {
+                if (peaks.isEmpty() || x - peaks.last() >= 8) {
+                    peaks.add(x)
+                } else if (v > colVertEdge[peaks.last()]) {
+                    peaks[peaks.lastIndex] = x
+                }
+            }
+        }
+
+        val yTop = (gh * 0.14f).toInt()
+        val yBot = (gh * 0.72f).toInt()
+        val spanY = (yBot - yTop + 1).coerceAtLeast(1)
+        val found = mutableListOf<LiveSceneSuggestion>()
+
+        for (px in peaks) {
+            var vertHits = 0
+            for (y in yTop..yBot) {
+                val gxMax = max(gradX[y * gw + px], max(gradX[y * gw + px - 1], gradX[y * gw + px + 1]))
+                if (gxMax > 0.036f) vertHits++
+            }
+            val continuity = vertHits.toFloat() / spanY
+            if (continuity < 0.42f) continue
+
+            // Cosine shading difference between left wall face and right wall face at the corner!
+            val leftFace = sampleRect(rArr, gArr, bArr, luma, gw, gh, (px - 10).coerceAtLeast(1), yTop + 4, (px - 2).coerceAtLeast(2), yBot - 4)
+            val rightFace = sampleRect(rArr, gArr, bArr, luma, gw, gh, (px + 2).coerceAtMost(gw - 2), yTop + 4, (px + 10).coerceAtMost(gw - 1), yBot - 4)
+            val lumaContrast = abs(leftFace.meanLuma - rightFace.meanLuma)
+            val colorContrast = abs(leftFace.meanR - rightFace.meanR) + abs(leftFace.meanG - rightFace.meanG) + abs(leftFace.meanB - rightFace.meanB)
+
+            val normX = px.toFloat() / gw
+            val matchingSeamCorner = seamCorners.minByOrNull { abs(it.normX - normX) }?.takeIf { abs(it.normX - normX) < 0.14f }
+            if (lumaContrast < 0.042f && colorContrast < 16 && matchingSeamCorner == null) continue
+
+            val raySeamY = rayHits.minByOrNull { abs(it.normX - normX) }?.seamNormY?.coerceIn(0.45f, 0.85f) ?: 0.72f
+            val box = RectF(
+                (normX - 0.055f).coerceIn(0.04f, 0.88f),
+                0.14f,
+                (normX + 0.055f).coerceIn(0.12f, 0.96f),
+                raySeamY,
+            )
+            val seamBoost = if (matchingSeamCorner != null) 0.16f else 0f
+            val conf = (0.50f + continuity * 0.24f + lumaContrast.coerceAtMost(0.22f) * 0.7f + seamBoost).coerceIn(0.52f, 0.92f)
+            found += LiveSceneSuggestion(
+                id = "arch_corner_$px",
+                labelPt = "Quina",
+                category = ObjectCategory.CORNER,
+                surfaceKind = SurfaceKind.WALL,
+                confidence = conf,
+                boxNorm = box,
+                dominantColorHex = leftFace.hex,
+                secondaryColorHex = rightFace.hex,
+                roughness = 0.78f,
+            )
+        }
+
+        // If optical seam corner was clear even without strong texture shading, still emit the top seam corner
+        if (found.isEmpty() && seamCorners.isNotEmpty()) {
+            val sc = seamCorners.first()
+            val normX = sc.normX.coerceIn(0.08f, 0.92f)
+            val bot = sc.seamNormY.coerceIn(0.42f, 0.84f)
+            val midColor = sampleRect(rArr, gArr, bArr, luma, gw, gh, ((normX - 0.06f) * gw).toInt(), (gh * 0.25f).toInt(), ((normX + 0.06f) * gw).toInt(), (bot * gh).toInt())
+            found += LiveSceneSuggestion(
+                id = "arch_seam_corner",
+                labelPt = "Quina",
+                category = ObjectCategory.CORNER,
+                surfaceKind = SurfaceKind.WALL,
+                confidence = 0.60f,
+                boxNorm = RectF((normX - 0.05f).coerceAtLeast(0.04f), (bot - 0.42f).coerceAtLeast(0.10f), (normX + 0.05f).coerceAtMost(0.96f), bot),
+                dominantColorHex = midColor.hex,
+                secondaryColorHex = midColor.darkHex,
+                roughness = 0.78f,
+            )
+        }
+
+        return found.sortedByDescending { it.confidence }.take(2)
+    }
+
+    private data class StairsDetectionResult(
+        val suggestion: LiveSceneSuggestion,
+        val stepCount: Int,
+    )
+
+    /**
+     * Detects BOTH 2–3 Degraus (steps/curbs/porch risers) AND 4+ full Escada flights,
+     * handling perspective foreshortening where upper steps appear progressively narrower in screen Y.
+     */
+    private fun detectStepsAndStairs(
+        rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
+        gradY: FloatArray, rowHorizEdge: FloatArray, gw: Int, gh: Int, pitchDeg: Float,
+    ): StairsDetectionResult? {
+        if (pitchDeg > 22f || pitchDeg < -68f) return null
+        val yStart = (gh * 0.22f).toInt()
+        val yEnd = (gh * 0.92f).toInt()
+        val avgRow = rowHorizEdge.slice(yStart..yEnd).average().toFloat().coerceAtLeast(0.01f)
+
+        val peaks = mutableListOf<Int>()
+        for (y in yStart + 2..yEnd - 2) {
+            val v = rowHorizEdge[y]
+            if (v > avgRow * 1.28f && v >= rowHorizEdge[y - 1] && v >= rowHorizEdge[y + 1] &&
+                v >= rowHorizEdge[y - 2] && v >= rowHorizEdge[y + 2]
+            ) {
+                if (peaks.isEmpty() || y - peaks.last() >= 4) {
+                    peaks.add(y)
+                } else if (v > rowHorizEdge[peaks.last()]) {
+                    peaks[peaks.lastIndex] = y
+                }
+            }
+        }
+        if (peaks.size < 2) return null
+
+        // Filter peaks that genuinely span horizontally across the step width
+        val validPeaks = peaks.filter { py ->
+            var hits = 0
+            for (x in (gw * 0.14f).toInt() until (gw * 0.86f).toInt()) {
+                if (gradY[py * gw + x] > 0.036f) hits++
+            }
+            hits >= gw * 0.26f
+        }
+        if (validPeaks.size < 2) return null
+
+        // Find longest sub-sequence with realistic perspective step spacing (4..28 rows)
+        // Perspective rule: upper gaps <= lower gaps * 1.45 + 2 (steps compress slightly toward horizon!)
+        var bestSeq = mutableListOf<Int>()
+        for (start in validPeaks.indices) {
+            val seq = mutableListOf(validPeaks[start])
+            for (j in start + 1 until validPeaks.size) {
+                val gap = validPeaks[j] - seq.last()
+                if (gap !in 4..28) continue
+                if (seq.size >= 2) {
+                    val prevGap = seq.last() - seq[seq.size - 2]
+                    // Upper gap (smaller Y -> prevGap) must not wildly exceed lower gap (larger Y -> gap)
+                    if (prevGap > gap * 1.55f + 3f && gap > prevGap * 1.65f + 3f) continue
+                }
+                seq.add(validPeaks[j])
+            }
+            if (seq.size > bestSeq.size) bestSeq = seq
+        }
+        if (bestSeq.size < 2) return null
+
+        // Verify riser/tread alternating luminance contrast between step edges
+        var contrastPairs = 0
+        for (k in 0 until bestSeq.lastIndex) {
+            val yA = bestSeq[k]; val yB = bestSeq[k + 1]
+            val midY = (yA + yB) / 2
+            val above = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, yA.coerceAtLeast(1), midY.coerceAtLeast(yA + 1))
+            val below = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, midY, yB.coerceAtMost(gh - 1))
+            if (abs(above.meanLuma - below.meanLuma) > 0.025f || rowHorizEdge[yA] > avgRow * 1.45f) {
+                contrastPairs++
+            }
+        }
+        if (bestSeq.size == 2 && contrastPairs == 0) return null
+        if (bestSeq.size >= 3 && contrastPairs < 2) return null
+
+        val topNorm = (bestSeq.first().toFloat() / gh).coerceIn(0.18f, 0.78f)
+        val botNorm = (bestSeq.last().toFloat() / gh).coerceIn(topNorm + 0.10f, 0.94f)
+        val box = RectF(0.14f, topNorm, 0.86f, botNorm)
+        val stBand = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, bestSeq.first(), bestSeq.last())
+        val stepCnt = bestSeq.size.coerceIn(2, 14)
+        val conf = when {
+            stepCnt >= 4 -> (0.58f + (stepCnt - 3) * 0.055f).coerceIn(0.58f, 0.92f)
+            else -> (0.53f + contrastPairs * 0.06f).coerceIn(0.53f, 0.76f)
+        }
+        val sug = LiveSceneSuggestion(
+            id = "arch_stairs",
+            labelPt = if (stepCnt <= 3) "Degraus" else "Escada",
+            category = ObjectCategory.STAIRS,
+            surfaceKind = SurfaceKind.OBJECT,
+            confidence = conf,
+            boxNorm = box,
+            dominantColorHex = stBand.hex,
+            secondaryColorHex = stBand.darkHex,
+            roughness = 0.74f,
+        )
+        return StairsDetectionResult(suggestion = sug, stepCount = stepCnt)
+    }
+
+    private data class GarageSignal(
+        val isGarage: Boolean,
+        val gateSuggestion: LiveSceneSuggestion?,
+    )
+
+    /**
+     * Detects Garage terrain & slatted garage doors (Portão basculante/enrolar):
+     * - Neutral low-saturation concrete/cement/epoxy floor (saturation < 0.20, luma 0.20..0.72)
+     * - EITHER wide bay between walls OR periodic slatted horizontal garage gate ribs OR bright exterior portal framed by darker garage bay.
+     */
+    private fun detectGarageSignal(
+        rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
+        gradY: FloatArray, rowHorizEdge: FloatArray, gw: Int, gh: Int,
+        lowerBand: BandStats, midBand: BandStats, upperBand: BandStats,
+        rayHits: List<VideoRayHit>, skyRatio: Float,
+    ): GarageSignal {
+        val concreteFloor = lowerBand.meanSat < 0.20f && lowerBand.meanLuma in 0.20f..0.74f && lowerBand.edgeDensity < 0.095f
+        val leftDist = rayHits.take(3).minOfOrNull { it.distanceMeters } ?: 3f
+        val rightDist = rayHits.takeLast(3).minOfOrNull { it.distanceMeters } ?: 3f
+        val wideBay = (leftDist + rightDist) >= 2.65f && leftDist < 3.5f && rightDist < 3.5f
+
+        // Detect periodic slatted horizontal ribs of a garage gate across >= 52% screen width in upper-mid frame
+        val gTop = (gh * 0.14f).toInt()
+        val gBot = (gh * 0.62f).toInt()
+        val avgRow = rowHorizEdge.slice(gTop..gBot).average().toFloat().coerceAtLeast(0.01f)
+        val slats = mutableListOf<Int>()
+        for (y in gTop + 1..gBot - 1) {
+            if (rowHorizEdge[y] > avgRow * 1.25f && rowHorizEdge[y] >= rowHorizEdge[y - 1] && rowHorizEdge[y] >= rowHorizEdge[y + 1]) {
+                var spanHits = 0
+                for (x in (gw * 0.16f).toInt() until (gw * 0.84f).toInt()) {
+                    if (gradY[y * gw + x] > 0.032f) spanHits++
+                }
+                if (spanHits > gw * 0.44f && (slats.isEmpty() || y - slats.last() >= 3)) {
+                    slats.add(y)
+                }
+            }
+        }
+        val hasSlattedGate = slats.size >= 4 && midBand.meanSat < 0.28f && skyRatio < 0.10f
+        val brightPortalAhead = upperBand.meanLuma < 0.42f && rayHits.drop(3).take(5).any { it.isOpenCorridor } &&
+            midBand.meanLuma > upperBand.meanLuma + 0.18f && concreteFloor
+
+        val isGarage = (concreteFloor && hasSlattedGate) || (concreteFloor && wideBay && brightPortalAhead) || (hasSlattedGate && slats.size >= 5)
+        val gateSug = if (hasSlattedGate) {
+            val box = RectF(0.10f, (slats.first().toFloat() / gh).coerceIn(0.10f, 0.40f), 0.90f, (slats.last().toFloat() / gh).coerceIn(0.48f, 0.78f))
+            LiveSceneSuggestion(
+                id = "arch_garage_gate",
+                labelPt = "Portão Garagem",
+                category = ObjectCategory.DOOR,
+                surfaceKind = SurfaceKind.WALL,
+                confidence = (0.58f + (slats.size - 3) * 0.05f).coerceIn(0.58f, 0.88f),
+                boxNorm = box,
+                dominantColorHex = midBand.hex,
+                secondaryColorHex = midBand.darkHex,
+                roughness = 0.55f,
+            )
+        } else null
+
+        return GarageSignal(isGarage = isGarage, gateSuggestion = gateSug)
+    }
 
     private fun computeSkyRatio(
         rArr: IntArray, gArr: IntArray, bArr: IntArray,
@@ -487,7 +902,7 @@ class ArchitecturalMeshEngine {
 
     private fun isOutdoorGround(lower: BandStats): Boolean {
         val isGrass = lower.meanG > lower.meanR * 1.12f && lower.meanG > lower.meanB * 1.12f
-        val isAsphalt = lower.meanLuma < 0.42f && lower.edgeDensity > 0.06f && lower.meanSat < 0.16f
+        val isAsphalt = lower.meanLuma < 0.40f && lower.edgeDensity > 0.065f && lower.meanSat < 0.16f
         val isDirtOrStone = lower.meanR > lower.meanB * 1.24f && lower.edgeDensity > 0.075f
         return isGrass || isAsphalt || isDirtOrStone
     }
@@ -495,7 +910,7 @@ class ArchitecturalMeshEngine {
     private fun detectLowWallMureta(
         rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
         gradY: FloatArray, rowHorizEdge: FloatArray, gw: Int, gh: Int,
-        lowerBand: BandStats, upperBand: BandStats, skyRatio: Float, pitchDeg: Float,
+        skyRatio: Float, pitchDeg: Float,
     ): LiveSceneSuggestion? {
         if (pitchDeg < -26f || pitchDeg > 24f) return null
         val yStart = (gh * 0.34f).toInt()
@@ -504,7 +919,6 @@ class ArchitecturalMeshEngine {
         val capRow = (yStart..yEnd).maxByOrNull { rowHorizEdge[it] } ?: return null
         if (rowHorizEdge[capRow] < avgRow * 1.85f) return null
 
-        // Count how many columns actually carry the horizontal cap edge across the width
         var spanHits = 0
         for (x in (gw * 0.08f).toInt() until (gw * 0.92f).toInt()) {
             val strength = gradY[capRow * gw + x] + gradY[(capRow + 1).coerceAtMost(gh - 1) * gw + x]
@@ -513,7 +927,6 @@ class ArchitecturalMeshEngine {
         val spanFrac = spanHits.toFloat() / (gw * 0.84f)
         if (spanFrac < 0.50f) return null
 
-        // Above the cap must be noticeably brighter / sky-like / more open than the solid wall below
         val belowCap = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, capRow + 3, (capRow + 18).coerceAtMost(gh - 1))
         val aboveCap = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, (capRow - 18).coerceAtLeast(1), capRow - 2)
         val brightnessJump = aboveCap.meanLuma - belowCap.meanLuma
@@ -529,84 +942,28 @@ class ArchitecturalMeshEngine {
         )
     }
 
-    private fun detectStairs(
-        rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
-        gradY: FloatArray, rowHorizEdge: FloatArray, gw: Int, gh: Int, pitchDeg: Float,
-    ): LiveSceneSuggestion? {
-        if (pitchDeg > 28f || pitchDeg < -68f) return null
-        val yStart = (gh * 0.26f).toInt()
-        val yEnd = (gh * 0.90f).toInt()
-        val avgRow = rowHorizEdge.slice(yStart..yEnd).average().toFloat().coerceAtLeast(0.01f)
-
-        // Local maxima horizontal step edges
-        val peaks = mutableListOf<Int>()
-        for (y in yStart + 2..yEnd - 2) {
-            val v = rowHorizEdge[y]
-            if (v > avgRow * 1.38f && v >= rowHorizEdge[y - 1] && v >= rowHorizEdge[y + 1] &&
-                v >= rowHorizEdge[y - 2] && v >= rowHorizEdge[y + 2]
-            ) {
-                if (peaks.isEmpty() || y - peaks.last() >= 5) {
-                    peaks.add(y)
-                } else if (v > rowHorizEdge[peaks.last()]) {
-                    peaks[peaks.lastIndex] = y
-                }
-            }
-        }
-        if (peaks.size < 4) return null
-
-        // Check consistent step spacing (periodic staircase signature!)
-        val diffs = peaks.zipWithNext { a, b -> (b - a).toFloat() }
-        val meanStep = diffs.average().toFloat()
-        if (meanStep !in 5f..18f) return null
-        val variance = diffs.map { (it - meanStep) * (it - meanStep) }.average().toFloat()
-        val cv = sqrt(variance) / meanStep
-        if (cv > 0.48f) return null
-
-        // Verify horizontal span continuity on those peaks
-        var strongPeaks = 0
-        for (py in peaks) {
-            var hits = 0
-            for (x in (gw * 0.16f).toInt() until (gw * 0.84f).toInt()) {
-                if (gradY[py * gw + x] > 0.042f) hits++
-            }
-            if (hits > gw * 0.30f) strongPeaks++
-        }
-        if (strongPeaks < 4) return null
-
-        val topNorm = (peaks.first().toFloat() / gh).coerceIn(0.20f, 0.70f)
-        val botNorm = (peaks.last().toFloat() / gh).coerceIn(topNorm + 0.18f, 0.94f)
-        val box = RectF(0.14f, topNorm, 0.86f, botNorm)
-        val stBand = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, peaks.first(), peaks.last())
-        val conf = (0.54f + (strongPeaks - 3) * 0.06f + (0.48f - cv) * 0.25f).coerceIn(0.54f, 0.90f)
-        return LiveSceneSuggestion(
-            id = "arch_stairs", labelPt = "Escada", category = ObjectCategory.STAIRS,
-            surfaceKind = SurfaceKind.OBJECT, confidence = conf, boxNorm = box,
-            dominantColorHex = stBand.hex, secondaryColorHex = stBand.darkHex, roughness = 0.74f,
-        )
-    }
-
     private fun detectRoof(
         rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
-        diagEdge: FloatArray, rowHorizEdge: FloatArray, gw: Int, gh: Int,
+        diagEdge: FloatArray, gw: Int, gh: Int,
         skyRatio: Float, pitchDeg: Float,
     ): LiveSceneSuggestion? {
         if (pitchDeg < -8f && skyRatio < 0.08f) return null
         val yEnd = (gh * 0.48f).toInt()
-        var diagSum = 0f; var diagCnt = 0
+        var diagCnt = 0
         var minX = gw; var maxX = -1; var minY = yEnd; var maxY = -1
         for (y in 2 until yEnd) {
             for (x in 2 until gw - 2) {
                 val d = diagEdge[y * gw + x]
                 if (d > 0.045f) {
-                    diagSum += d; diagCnt++
+                    diagCnt++
                     if (x < minX) minX = x; if (x > maxX) maxX = x
                     if (y < minY) minY = y; if (y > maxY) maxY = y
                 }
             }
         }
         val topBand = sampleBand(rArr, gArr, bArr, luma, FloatArray(gw * gh), FloatArray(gw * gh), gw, gh, 2, yEnd)
-        val hasTileColor = (topBand.meanR > topBand.meanB * 1.28f && topBand.meanR > 85) || // terracotta clay tile
-            (topBand.meanLuma < 0.36f && pitchDeg > 10f) // dark shingle/metal roof tilted up
+        val hasTileColor = (topBand.meanR > topBand.meanB * 1.28f && topBand.meanR > 85) ||
+            (topBand.meanLuma < 0.36f && pitchDeg > 10f)
         val strongSlopes = diagCnt >= 52 && maxX > minX && maxY > minY
         if (!strongSlopes && !(hasTileColor && skyRatio > 0.06f)) return null
 
@@ -670,10 +1027,6 @@ class ArchitecturalMeshEngine {
         )
     }
 
-    /**
-     * Multi-window detector: finds both bright daylight windows AND dark tinted/glass facade windows,
-     * requiring crisp contrast on >= 3 of 4 framing borders.
-     */
     private fun detectWindowsMulti(
         rArr: IntArray, gArr: IntArray, bArr: IntArray, luma: FloatArray,
         gradX: FloatArray, gradY: FloatArray, gw: Int, gh: Int,
@@ -767,33 +1120,39 @@ class ArchitecturalMeshEngine {
         )
     }
 
-    // ─── Progressive Spatial Accumulation Helpers ────────────────────────────
+    // ─── Progressive Spatial Accumulation + Convergence Helpers ────────────────
 
     private fun upsertStructure(
         key: String, cat: ObjectCategory, boxNorm: RectF,
-        camX: Float, camY: Float, camZ: Float, yawDeg: Float, pitchDeg: Float,
-        fovH: Float, fovV: Float, tanHalfH: Float, tanHalfV: Float,
+        camX: Float, camZ: Float, yawDeg: Float, fovH: Float,
+        tanHalfH: Float, tanHalfV: Float,
         estDist: Float, yFloor: Float, colorHex: String, secHex: String,
-        rough: Float, conf: Float, roomName: String,
+        rough: Float, conf: Float, roomName: String, nowMs: Long,
+        overrideWidthMeters: Float? = null,
+        overrideHeightMeters: Float? = null,
     ) {
         val normCX = boxNorm.centerX() - 0.5f
         val objYawRad = Math.toRadians((yawDeg + normCX * fovH).toDouble())
         val ox = camX + sin(objYawRad).toFloat() * estDist
         val oz = camZ - cos(objYawRad).toFloat() * estDist
-        val estW = (2f * estDist * boxNorm.width().coerceIn(0.10f, 0.92f) * tanHalfH).coerceIn(cat.minWidth, cat.maxWidth)
-        val estH = (2f * estDist * boxNorm.height().coerceIn(0.10f, 0.88f) * tanHalfV).coerceIn(cat.minHeight, cat.maxHeight)
+        val estW = overrideWidthMeters ?: (2f * estDist * boxNorm.width().coerceIn(0.10f, 0.92f) * tanHalfH).coerceIn(cat.minWidth, cat.maxWidth)
+        val estH = overrideHeightMeters ?: (2f * estDist * boxNorm.height().coerceIn(0.10f, 0.88f) * tanHalfV).coerceIn(cat.minHeight, cat.maxHeight)
         val rotY = Object3DTracker.snapToCardinal(yawDeg).wallRotY
 
-        val prev = structAccum[key]
+        // Spatial fusion: merge into ANY existing structure of same category within 0.82m!
+        val mergeRadius = if (cat == ObjectCategory.CORNER) 0.58f else 0.82f
+        val prev = structAccum[key] ?: structAccum.values.firstOrNull {
+            it.category == cat && hypot((it.x - ox).toDouble(), (it.z - oz).toDouble()) <= mergeRadius
+        }
         if (prev == null) {
             structAccum[key] = StructAccumulator(
                 id = key, category = cat, x = ox, y = yFloor, z = oz, rotY = rotY,
                 width = estW, depth = cat.defaultDepth, height = estH,
                 colorHex = colorHex, secHex = secHex, roughness = rough,
-                confidence = conf, obsCount = 1, roomName = roomName,
+                confidence = conf, obsCount = 1, roomName = roomName, lastSeenMs = nowMs,
             )
         } else {
-            prev.refine(ox, yFloor, oz, estW, estH, colorHex, conf)
+            prev.refine(ox, yFloor, oz, estW, estH, colorHex, conf, nowMs)
         }
     }
 
@@ -812,25 +1171,43 @@ class ArchitecturalMeshEngine {
         var structureTag: String,
         var obsCount: Int,
         var confidence: Float,
+        var lastSeenMs: Long,
     ) {
-        fun refine(seg: CapturedPlaneSegment, tag: String) {
-            val prevW = obsCount.toFloat().coerceAtMost(24f)
-            val total = prevW + 1f
-            cx = (cx * prevW + seg.centerX) / total
-            cy = (cy * prevW + seg.centerY) / total
-            cz = (cz * prevW + seg.centerZ) / total
-            w = (w * prevW + seg.widthMeters) / total
-            h = (h * prevW + seg.heightMeters) / total
-            roughness = (roughness * prevW + seg.roughness) / total
-            lightIntensity = (lightIntensity * prevW + seg.lightIntensity) / total
+        fun refine(seg: CapturedPlaneSegment, tag: String, nowMs: Long, clampShift: Boolean) {
+            lastSeenMs = nowMs
+            // Damped Kalman-like gain: more observations -> smaller step, plus outlier clamping!
+            val gain = (1f / (obsCount + 1f).coerceAtMost(14f)).coerceIn(0.08f, 0.35f)
+            val dx = (seg.centerX - cx).let { if (clampShift) it.coerceIn(-0.42f, 0.42f) else it }
+            val dz = (seg.centerZ - cz).let { if (clampShift) it.coerceIn(-0.42f, 0.42f) else it }
+            cx += dx * gain
+            cy += (seg.centerY - cy) * gain
+            cz += dz * gain
+            // Gradually tighten/extend wall width smoothly without wild jumps
+            w += (seg.widthMeters - w).coerceIn(-0.35f, 0.45f) * gain
+            h += (seg.heightMeters - h) * gain
+            roughness += (seg.roughness - roughness) * gain
+            lightIntensity += (seg.lightIntensity - lightIntensity) * gain
+
             val c = runCatching { Color.parseColor(seg.dominantColorHex ?: "#CBD5E1") }.getOrDefault(0xFFCBD5E1.toInt())
-            r = ((r * prevW + Color.red(c)) / total).roundToInt()
-            g = ((g * prevW + Color.green(c)) / total).roundToInt()
-            b = ((b * prevW + Color.blue(c)) / total).roundToInt()
+            r = (r + (Color.red(c) - r) * gain).roundToInt().coerceIn(0, 255)
+            g = (g + (Color.green(c) - g) * gain).roundToInt().coerceIn(0, 255)
+            b = (b + (Color.blue(c) - b) * gain).roundToInt().coerceIn(0, 255)
+
             if (texturePath == null && seg.texturePath != null) texturePath = seg.texturePath
             if (tag == "MURETA" || obsCount < 4) structureTag = tag
+
+            // Recompute clean polygon from stabilized center & width
+            if (kind == SurfaceKind.WALL) {
+                val rad = Math.toRadians(rotY.toDouble())
+                val vx = cos(rad).toFloat() * (w / 2f)
+                val vz = sin(rad).toFloat() * (w / 2f)
+                polygon = listOf(
+                    Point2D(round2(cx - vx), round2(cz - vz)),
+                    Point2D(round2(cx + vx), round2(cz + vz)),
+                )
+            }
             obsCount++
-            confidence = progressiveConfidence(obsCount, 0.40f)
+            confidence = progressiveConfidence(obsCount, 0.42f)
         }
 
         fun toSegment(): CapturedPlaneSegment = CapturedPlaneSegment(
@@ -849,7 +1226,7 @@ class ArchitecturalMeshEngine {
         )
 
         companion object {
-            fun from(seg: CapturedPlaneSegment, tag: String, initialConf: Float): PlaneAccumulator {
+            fun from(seg: CapturedPlaneSegment, tag: String, initialConf: Float, nowMs: Long): PlaneAccumulator {
                 val c = runCatching { Color.parseColor(seg.dominantColorHex ?: "#CBD5E1") }.getOrDefault(0xFFCBD5E1.toInt())
                 return PlaneAccumulator(
                     id = seg.id, kind = seg.kind,
@@ -861,6 +1238,7 @@ class ArchitecturalMeshEngine {
                     roughness = seg.roughness, texturePath = seg.texturePath,
                     lightIntensity = seg.lightIntensity, roomName = seg.roomName,
                     structureTag = tag, obsCount = 1, confidence = initialConf,
+                    lastSeenMs = nowMs,
                 )
             }
         }
@@ -875,15 +1253,16 @@ class ArchitecturalMeshEngine {
         var colorHex: String, var secHex: String,
         var roughness: Float, var confidence: Float,
         var obsCount: Int, var roomName: String,
+        var lastSeenMs: Long,
     ) {
-        fun refine(nx: Float, ny: Float, nz: Float, nw: Float, nh: Float, newHex: String, newConf: Float) {
-            val prevW = obsCount.toFloat().coerceAtMost(20f)
-            val total = prevW + 1f
-            x = (x * prevW + nx) / total
-            y = (y * prevW + ny) / total
-            z = (z * prevW + nz) / total
-            width = (width * prevW + nw) / total
-            height = (height * prevW + nh) / total
+        fun refine(nx: Float, ny: Float, nz: Float, nw: Float, nh: Float, newHex: String, newConf: Float, nowMs: Long) {
+            lastSeenMs = nowMs
+            val gain = (1f / (obsCount + 1f).coerceAtMost(12f)).coerceIn(0.10f, 0.35f)
+            x += (nx - x).coerceIn(-0.45f, 0.45f) * gain
+            y += (ny - y) * gain
+            z += (nz - z).coerceIn(-0.45f, 0.45f) * gain
+            width += (nw - width) * gain
+            height += (nh - height) * gain
             obsCount++
             confidence = max(confidence, newConf).coerceAtMost(0.98f)
             colorHex = newHex

@@ -430,6 +430,12 @@ private fun DrawScope.drawRealFurniturePlan(
                 drawRect(realFill.copy(alpha = 0.50f), tl, Size(w, d))
                 drawRect(WallOuter, tl, Size(w, d), style = Stroke(2.2.dp.toPx()))
             }
+            ObjectCategory.CORNER -> {
+                val arm = max(min(w, d) * 1.3f, 9.dp.toPx())
+                drawLine(Color(0xFF0EA5E9), Offset(center.x - arm / 2f, center.y), Offset(center.x + arm / 2f, center.y), strokeWidth = 2.4.dp.toPx())
+                drawLine(Color(0xFF0EA5E9), Offset(center.x, center.y - arm / 2f), Offset(center.x, center.y + arm / 2f), strokeWidth = 2.4.dp.toPx())
+                drawCircle(Color(0xFF0EA5E9), radius = 3.2.dp.toPx(), center = center)
+            }
             else -> {
                 drawRect(realFill, tl, Size(w, d))
                 drawRect(realStroke, tl, Size(w, d), style = Stroke(1.2.dp.toPx()))
@@ -437,7 +443,7 @@ private fun DrawScope.drawRealFurniturePlan(
         }
     }
 
-    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT && obj.category != ObjectCategory.DOOR && obj.category != ObjectCategory.WINDOW && obj.category != ObjectCategory.STAIRS) {
+    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT && obj.category != ObjectCategory.DOOR && obj.category != ObjectCategory.WINDOW && obj.category != ObjectCategory.STAIRS && obj.category != ObjectCategory.CORNER) {
         val m = textMeasurer.measure(obj.category.displayNamePt, style = labelStyle)
         drawText(m, topLeft = Offset(center.x - m.size.width / 2f, center.y - m.size.height / 2f))
     }

@@ -138,6 +138,46 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Authoritatively mirrors ArchitecturalMeshEngine's fused & ghost-pruned state so
+     * reprocessing cleans and sharpens walls/corners/floors instead of piling up duplicate segments.
+     */
+    fun applyAuthoritativeArchMesh(
+        floors: List<CapturedPlaneSegment>,
+        walls: List<CapturedPlaneSegment>,
+        structures: List<ScannedObject3D>,
+        pointCloud: List<Point3D>,
+        ambientIntensity: Float,
+    ) {
+        seenFloorIds.clear()
+        floors.forEach { seenFloorIds[it.id] = it }
+
+        seenWallIds.clear()
+        walls.forEach { seenWallIds[it.id] = it }
+
+        _uiState.update { st ->
+            // Preserve user-tapped/manually committed objects while authoritatively syncing MALHA_3D_REFINADA structures
+            val manualObjs = st.scannedObjects.filter { it.captureSource != "MALHA_3D_REFINADA" }
+            val mergedObjs = (manualObjs + structures)
+            val reclassified = AutoRoomClassifier.autoAssignRooms(mergedObjs)
+            val activeRoom = AutoRoomClassifier.inferActiveRoomAt(st.cameraX, st.cameraZ, reclassified)
+
+            val mergedCloud = if (pointCloud.isNotEmpty()) {
+                val combined = st.pointCloudSamples + pointCloud
+                if (combined.size > 480) combined.takeLast(480) else combined
+            } else st.pointCloudSamples
+
+            st.copy(
+                floorPlanes = seenFloorIds.values.toList(),
+                wallPlanes = seenWallIds.values.toList(),
+                scannedObjects = reclassified,
+                pointCloudSamples = mergedCloud,
+                activeRoom = activeRoom,
+                ambientIntensity = ambientIntensity,
+            )
+        }
+    }
+
     fun syncArchitecturalStructures(structures: List<ScannedObject3D>) {
         if (structures.isEmpty()) return
         _uiState.update { st ->

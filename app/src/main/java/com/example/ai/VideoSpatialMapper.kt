@@ -18,7 +18,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
@@ -29,35 +28,35 @@ data class VideoRayHit(
     val seamNormY: Float,       // 0f..1f vertical row where floor meets wall/obstacle
     val distanceMeters: Float,  // estimated pinhole ground-plane distance in meters
     val isOpenCorridor: Boolean,
+    val isCornerInflection: Boolean = false,
     val colorHex: String,
+)
+
+data class VideoSeamCorner(
+    val wx: Float,
+    val wz: Float,
+    val normX: Float,
+    val seamNormY: Float,
+    val distMeters: Float,
+    val kind: String, // "V_QUINA" (convex/concave room corner) or "L_CURVA" (corridor turn)
 )
 
 data class VideoFrame3DUpdate(
     val timestampMs: Long,
     val floorTiles: List<CapturedPlaneSegment>,
     val wallSegments: List<CapturedPlaneSegment>,
+    val seamCorners: List<VideoSeamCorner>,
     val pointCloud: List<Point3D>,
     val visualForwardMeters: Float,
     val rayHits: List<VideoRayHit>,
+    val corridorSignal: Float, // 0f..1f corridor geometry confidence (converging walls / narrow bay)
     val sceneHintPt: String,
 )
 
 /**
  * Offline Video-to-3D Spatial Mapper ("LiDAR-by-Video"):
  * Processes every live camera frame alongside IMU pitch/yaw to convert EVERYTHING visible on screen
- * into real metric 3D geometry — preserving L-corridors, T-junctions, doorways, corners, and walls.
- *
- * Pipeline per frame (~2-4ms CPU, 100% offline):
- * 1. Downsamples frame to 63x84 RGB + luminance + weighted Sobel gradients.
- * 2. Computes radial visual-odometry divergence vs previous frame to detect smooth walking forward
- *    even when handheld accelerometer steps are subtle.
- * 3. Casts 7 horizontal angular rays across the active camera FOV (`0.5x` ultrawide or `1x`).
- *    Along each ray, finds the floor-to-wall / floor-to-obstacle seam row using color difference
- *    from the near floor + horizontal edge gradient.
- * 4. Projects hits using pinhole geometry (camY + IMU pitch) to stamp real floor tiles (preserving
- *    exact non-convex L-shapes!) and real spatially-binned wall segments with cropped JPEG textures.
- * 5. Extracts a live RGB 3D point cloud from salient video structure so objects, doorframes,
- *    skirting boards, and corridor turns immediately appear in 3D.
+ * into real metric 3D geometry — preserving L-corridors, garages, step aprons, and crisp 90° corners.
  */
 class VideoSpatialMapper {
 
@@ -65,12 +64,14 @@ class VideoSpatialMapper {
     private var prevYawDeg: Float = Float.NaN
     private var lastMotionPulseMs: Long = 0L
     private var motionAccumulator: Float = 0f
+    private var consecutiveFlowFrames: Int = 0
 
     fun reset() {
         prevLuma = null
         prevYawDeg = Float.NaN
         lastMotionPulseMs = 0L
         motionAccumulator = 0f
+        consecutiveFlowFrames = 0
     }
 
     fun processFrame(
@@ -107,7 +108,7 @@ class VideoSpatialMapper {
             luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
         }
 
-        // 1. Visual Odometry Forward Motion Pulse (supplements accelerometer steps when filming smoothly)
+        // 1. Visual Odometry Forward Motion Pulse (stabilized so handheld jitter never drifts)
         val visualForward = estimateVisualForwardMotion(luma, gw, gh, yawDegrees, pitchDegrees, nowMs)
 
         // 2. Compute gradients for floor-wall seam & 3D edge point cloud
@@ -150,9 +151,9 @@ class VideoSpatialMapper {
         val floorTiles = LinkedHashMap<String, CapturedPlaneSegment>()
         val wallSegments = LinkedHashMap<String, CapturedPlaneSegment>()
         val cloudPoints = mutableListOf<Point3D>()
-        val rayHits = mutableListOf<VideoRayHit>()
+        val rawRayData = mutableListOf<RawRayResult>()
 
-        // Always stamp the floor cell right under the user's feet so walked L-paths stay connected!
+        // Always stamp the floor cell right under the user's feet so walked L-paths & garages stay connected
         val footTile = makeFloorTile(
             wx = camX,
             wz = camZ,
@@ -162,11 +163,8 @@ class VideoSpatialMapper {
         )
         floorTiles[footTile.id] = footTile
 
-        // 4. Cast NUM_RAYS angular columns across the live video frame
+        // 4. Cast NUM_RAYS (11) angular columns across the live video frame
         val bandW = gw / NUM_RAYS
-        val wallPoints = mutableListOf<RayWallSample>()
-
-        // If looking steeply at the ceiling, skip ground raycasting
         val canRaycastGround = pitchDegrees < 28f
 
         if (canRaycastGround) {
@@ -174,155 +172,236 @@ class VideoSpatialMapper {
                 val xStart = (rIdx * bandW + 1).coerceIn(1, gw - 2)
                 val xEnd = (((rIdx + 1) * bandW) - 1).coerceIn(xStart + 1, gw - 1)
                 val xCenter = (xStart + xEnd) / 2f
+                val sx = xCenter.toInt().coerceIn(2, gw - 3)
                 val normX = xCenter / gw.toFloat()
 
-                // Walk upward from bottom row (0.90) to find the floor-to-wall / baseboard / obstacle seam
-                val yBot = (gh * 0.88f).toInt()
+                // Walk upward from bottom row (0.86) to (0.24) evaluating REGION-CONTINUITY seams
+                // (never triggers false break on 1-row tile grout lines or shadows!)
+                val yBot = (gh * 0.86f).toInt()
                 val yTop = (gh * 0.24f).toInt()
                 var bestSeamY = (gh * 0.50f).toInt()
                 var bestScore = -1f
                 var strongSeamFound = false
 
                 for (y in yBot downTo yTop) {
-                    var rowColorDist = 0f
                     var rowGy = 0f
                     var rowCnt = 0
                     for (x in xStart until xEnd) {
-                        val i = y * gw + x
-                        val cd = (abs(rArr[i] - baseFloorR) +
-                            abs(gArr[i] - baseFloorG) +
-                            abs(bArr[i] - baseFloorB)) / 255f
-                        rowColorDist += cd
-                        rowGy += gradY[i]
+                        rowGy += gradY[y * gw + x]
                         rowCnt++
                     }
                     if (rowCnt == 0) continue
-                    rowColorDist /= rowCnt
                     rowGy /= rowCnt
 
-                    // Combine horizontal baseboard edge + color shift from floor above this row
-                    val score = rowGy * 2.8f + rowColorDist * 0.85f
-                    // Check contrast between strip just below (floor) and strip just above (wall/object)
-                    val belowIdx = (y + 3).coerceAtMost(gh - 1) * gw + xCenter.toInt()
-                    val aboveIdx = (y - 3).coerceAtLeast(0) * gw + xCenter.toInt()
-                    val localJump = (abs(rArr[belowIdx] - rArr[aboveIdx]) +
-                        abs(gArr[belowIdx] - gArr[aboveIdx]) +
-                        abs(bArr[belowIdx] - bArr[aboveIdx])) / 255f
+                    // Multi-row floor region [y+2..y+7] vs sustained wall region [y-8..y-2]
+                    var belowR = 0; var belowG = 0; var belowB = 0; var bCnt = 0
+                    var aboveR = 0; var aboveG = 0; var aboveB = 0; var aCnt = 0
+                    for (dy in 2..7) {
+                        val yyB = (y + dy).coerceAtMost(gh - 1)
+                        val idxB = yyB * gw + sx
+                        belowR += rArr[idxB]; belowG += gArr[idxB]; belowB += bArr[idxB]; bCnt++
+                        val yyA = (y - dy - 1).coerceAtLeast(0)
+                        val idxA = yyA * gw + sx
+                        aboveR += rArr[idxA]; aboveG += gArr[idxA]; aboveB += bArr[idxA]; aCnt++
+                    }
+                    val bMeanR = belowR / bCnt; val bMeanG = belowG / bCnt; val bMeanB = belowB / bCnt
+                    val aMeanR = aboveR / aCnt; val aMeanG = aboveG / aCnt; val aMeanB = aboveB / aCnt
 
-                    val totalScore = score + localJump * 1.15f
-                    if (totalScore > bestScore) {
-                        bestScore = totalScore
+                    // Sustained difference between wall above and floor below (grout lines have ~0 diff!)
+                    val regionJump = (abs(bMeanR - aMeanR) + abs(bMeanG - aMeanG) + abs(bMeanB - aMeanB)) / (255f * 3f)
+                    // Difference relative to immediate bottom-center floor
+                    val aboveVsFloor = (abs(aMeanR - baseFloorR) + abs(aMeanG - baseFloorG) + abs(aMeanB - baseFloorB)) / (255f * 3f)
+
+                    // Vertical continuity above seam (walls/doorframes contain vertical tone/structure, tile floor does not)
+                    val score = rowGy * 2.4f + regionJump * 2.1f + aboveVsFloor * 0.95f
+                    if (score > bestScore) {
+                        bestScore = score
                         bestSeamY = y
                     }
-                    // Early-lock when hitting a clear baseboard/wall seam while moving upward
-                    if (localJump > 0.30f && rowGy > 0.055f && y < (gh * 0.84f).toInt()) {
+
+                    // Lock ONLY when both a genuine horizontal seam AND sustained regional departure hold
+                    if (rowGy > 0.052f && regionJump > 0.105f && aboveVsFloor > 0.085f && y < (gh * 0.80f).toInt()) {
                         bestSeamY = y
-                        bestScore = totalScore
+                        bestScore = score
                         strongSeamFound = true
                         break
                     }
                 }
 
                 val seamNormY = bestSeamY.toFloat() / gh.toFloat()
-                // Pitch offset of that exact pixel row relative to camera optical axis
                 val pixelPitchDeg = (0.5f - seamNormY) * fovV
                 val rayPitchDeg = pitchDegrees + pixelPitchDeg
 
-                // Determine real metric ground distance along this ray
-                val isOpenCorridor = (!strongSeamFound && bestScore < 0.62f) || rayPitchDeg >= -4.5f
-                val distMeters = if (rayPitchDeg < -4.5f) {
+                val isOpenCorridor = (!strongSeamFound && bestScore < 0.42f) || rayPitchDeg >= -4.2f
+                val distMeters = if (rayPitchDeg < -4.2f) {
                     val downRad = Math.toRadians((-rayPitchDeg).toDouble()).coerceIn(0.08, 1.38)
-                    (camY / tan(downRad)).toFloat().coerceIn(0.65f, MAX_RAY_DISTANCE)
+                    (camY / tan(downRad)).toFloat().coerceIn(0.75f, MAX_RAY_DISTANCE)
                 } else {
                     MAX_RAY_DISTANCE
                 }
 
-                // Sample real wall color slightly above the seam
                 val sampleY = (bestSeamY - 7).coerceIn(2, gh - 3)
-                val sx = xCenter.toInt().coerceIn(1, gw - 2)
                 val wColor = samplePatchHex(rArr, gArr, bArr, gw, gh, sx, sampleY, radius = 2)
                 val fColor = samplePatchHex(rArr, gArr, bArr, gw, gh, sx, (bestSeamY + 6).coerceIn(2, gh - 3), radius = 2)
 
-                rayHits += VideoRayHit(
+                rawRayData += RawRayResult(
+                    idx = rIdx,
                     normX = normX,
                     seamNormY = seamNormY,
-                    distanceMeters = distMeters,
+                    distMeters = distMeters,
                     isOpenCorridor = isOpenCorridor,
-                    colorHex = wColor,
+                    hasStrongEdge = strongSeamFound || bestScore >= 0.48f,
+                    wColor = wColor,
+                    fColor = fColor,
+                    sx = sx,
+                    bestSeamY = bestSeamY,
                 )
-
-                // Project ray direction into world space
-                val rayYawDeg = yawDegrees + (normX - 0.5f) * fovH
-                val rayYawRad = Math.toRadians(rayYawDeg.toDouble())
-                val dirX = sin(rayYawRad).toFloat()
-                val dirZ = -cos(rayYawRad).toFloat()
-
-                // Stamp walkable floor tiles strictly BETWEEN camera and the visible wall/obstacle hit!
-                val walkableDist = min(distMeters - 0.15f, if (isOpenCorridor) 3.1f else distMeters)
-                var stepD = TILE_SIZE
-                while (stepD <= walkableDist) {
-                    val tx = camX + dirX * stepD
-                    val tz = camZ + dirZ * stepD
-                    val tile = makeFloorTile(
-                        wx = tx,
-                        wz = tz,
-                        colorHex = if (stepD < 1.3f) baseFloorHex else fColor,
-                        ambientIntensity = ambientIntensity,
-                        activeRoom = activeRoom,
-                    )
-                    floorTiles[tile.id] = tile
-                    stepD += TILE_SIZE * 0.85f
-                }
-
-                // Record real wall hit ONLY if the ray hit a surface within valid mapping range
-                // (never seal off an open corridor vanishing down the hallway!)
-                if (!isOpenCorridor && distMeters in 0.70f..3.95f) {
-                    val wx = camX + dirX * distMeters
-                    val wz = camZ + dirZ * distMeters
-                    wallPoints += RayWallSample(
-                        wx = wx,
-                        wz = wz,
-                        dist = distMeters,
-                        normX = normX,
-                        seamY = seamNormY,
-                        colorHex = wColor,
-                        rayYawDeg = rayYawDeg,
-                        hasStrongEdge = strongSeamFound || bestScore >= 0.72f,
-                    )
-                }
-
-                // Sample 3 salient RGB 3D structure points above the seam (doorframes, corners, furniture edges)
-                val upperYStep = max(2, (bestSeamY - (gh * 0.10f).toInt()).coerceAtLeast(6) / 3)
-                var py = (bestSeamY - 4).coerceAtLeast(4)
-                var sampled = 0
-                while (py > (gh * 0.12f).toInt() && sampled < 3) {
-                    val pi = py * gw + sx
-                    if (edgeMag[pi] > 0.045f || sampled == 0) {
-                        val heightY = (camY + distMeters * tan(Math.toRadians((pitchDegrees + (0.5f - py.toFloat() / gh) * fovV).toDouble())).toFloat())
-                            .coerceIn(0.05f, 2.55f)
-                        val px = camX + dirX * distMeters
-                        val pz = camZ + dirZ * distMeters
-                        cloudPoints += Point3D(
-                            x = round2(px),
-                            y = round2(heightY),
-                            z = round2(pz),
-                            colorHex = SpatialCatalog.toColorHex(rArr[pi], gArr[pi], bArr[pi]),
-                        )
-                        sampled++
-                    }
-                    py -= upperYStep
-                }
             }
         }
 
-        // 5. Connect adjacent wall ray hits into crisp axis-aligned / angled wall segments!
-        // Group consecutive valid hits with close world distance (< 1.15m apart) so walls form
-        // clean straight runs along left wall, right wall, and real corridor corners.
+        // Smooth isolated 1-ray outlier spikes while preserving crisp step edges (Quinas)
+        val medianDists = FloatArray(rawRayData.size) { i ->
+            val dPrev = rawRayData.getOrNull(i - 1)?.distMeters ?: rawRayData[i].distMeters
+            val dCur = rawRayData[i].distMeters
+            val dNext = rawRayData.getOrNull(i + 1)?.distMeters ?: rawRayData[i].distMeters
+            // Only damp 1-ray spikes that diverge sharply from BOTH neighbors while neighbors agree
+            if (abs(dPrev - dNext) < 0.45f && abs(dCur - (dPrev + dNext) * 0.5f) > 1.10f) {
+                (dPrev + dNext) * 0.5f
+            } else {
+                dCur
+            }
+        }
+
+        // Detect seam corners (`Quinas`) & build clean rayHits + floorTiles + wallPoints
+        val rayHits = mutableListOf<VideoRayHit>()
+        val seamCorners = mutableListOf<VideoSeamCorner>()
+        val wallPoints = mutableListOf<RayWallSample>()
+        val cornerGapAfterRay = BooleanArray(rawRayData.size)
+
+        for (i in rawRayData.indices) {
+            val r = rawRayData[i]
+            val smoothDist = medianDists[i]
+            val rayYawDeg = yawDegrees + (r.normX - 0.5f) * fovH
+            val rayYawRad = Math.toRadians(rayYawDeg.toDouble())
+            val dirX = sin(rayYawRad).toFloat()
+            val dirZ = -cos(rayYawRad).toFloat()
+
+            // Corner / inflection detection between neighbors (V-corner peak or sharp L-turn depth jump)
+            var isCorner = false
+            if (i in 1 until rawRayData.lastIndex) {
+                val dL = medianDists[i - 1]
+                val dC = smoothDist
+                val dR = medianDists[i + 1]
+                val yL = rawRayData[i - 1].seamNormY
+                val yC = r.seamNormY
+                val yR = rawRayData[i + 1].seamNormY
+
+                // V-corner where wall seam rises/drops to a vertex peak (both sides closer or further)
+                val vPeak = (dC - dL > 0.32f && dC - dR > 0.32f) ||
+                    (dL - dC > 0.32f && dR - dC > 0.32f) ||
+                    (abs(yC - yL) > 0.03f && abs(yC - yR) > 0.03f && (yC - yL) * (yC - yR) > 0f)
+                // L-turn jump where one side is a near wall and adjacent ray opens into a corridor
+                val lJump = (abs(dC - dR) > 1.25f) || (r.isOpenCorridor != rawRayData[i + 1].isOpenCorridor)
+
+                if (vPeak || lJump) {
+                    isCorner = true
+                    cornerGapAfterRay[i] = true
+                    if (!r.isOpenCorridor && smoothDist in 0.80f..4.10f) {
+                        seamCorners += VideoSeamCorner(
+                            wx = round2(camX + dirX * smoothDist),
+                            wz = round2(camZ + dirZ * smoothDist),
+                            normX = r.normX,
+                            seamNormY = r.seamNormY,
+                            distMeters = smoothDist,
+                            kind = if (lJump) "L_CURVA" else "V_QUINA",
+                        )
+                    }
+                }
+            }
+
+            rayHits += VideoRayHit(
+                normX = r.normX,
+                seamNormY = r.seamNormY,
+                distanceMeters = smoothDist,
+                isOpenCorridor = r.isOpenCorridor,
+                isCornerInflection = isCorner,
+                colorHex = r.wColor,
+            )
+
+            // Stamp walkable floor tiles strictly BETWEEN camera and wall/obstacle hit
+            val walkableDist = min(smoothDist - 0.14f, if (r.isOpenCorridor) 3.4f else smoothDist)
+            var stepD = TILE_SIZE
+            while (stepD <= walkableDist) {
+                val tx = camX + dirX * stepD
+                val tz = camZ + dirZ * stepD
+                val tile = makeFloorTile(
+                    wx = tx,
+                    wz = tz,
+                    colorHex = if (stepD < 1.3f) baseFloorHex else r.fColor,
+                    ambientIntensity = ambientIntensity,
+                    activeRoom = activeRoom,
+                )
+                floorTiles[tile.id] = tile
+                stepD += TILE_SIZE * 0.85f
+            }
+
+            if (!r.isOpenCorridor && smoothDist in 0.78f..4.05f) {
+                wallPoints += RayWallSample(
+                    rayIndex = i,
+                    wx = camX + dirX * smoothDist,
+                    wz = camZ + dirZ * smoothDist,
+                    dist = smoothDist,
+                    normX = r.normX,
+                    seamY = r.seamNormY,
+                    colorHex = r.wColor,
+                    rayYawDeg = rayYawDeg,
+                    hasStrongEdge = r.hasStrongEdge,
+                )
+            }
+
+            // Sample 3 salient RGB 3D structure points above the seam
+            val upperYStep = max(2, (r.bestSeamY - (gh * 0.10f).toInt()).coerceAtLeast(6) / 3)
+            var py = (r.bestSeamY - 4).coerceAtLeast(4)
+            var sampled = 0
+            while (py > (gh * 0.12f).toInt() && sampled < 3) {
+                val pi = py * gw + r.sx
+                if (edgeMag[pi] > 0.045f || sampled == 0) {
+                    val heightY = (camY + smoothDist * tan(Math.toRadians((pitchDegrees + (0.5f - py.toFloat() / gh) * fovV).toDouble())).toFloat())
+                        .coerceIn(0.05f, 2.55f)
+                    cloudPoints += Point3D(
+                        x = round2(camX + dirX * smoothDist),
+                        y = round2(heightY),
+                        z = round2(camZ + dirZ * smoothDist),
+                        colorHex = SpatialCatalog.toColorHex(rArr[pi], gArr[pi], bArr[pi]),
+                    )
+                    sampled++
+                }
+                py -= upperYStep
+            }
+        }
+
+        // 5. Corner-preserving wall segmentation:
+        // Group consecutive rays ONLY if adjacent ray index, close world distance (< 0.95m),
+        // NO corner inflection split between them, AND consistent colinear direction!
         val chains = mutableListOf<MutableList<RayWallSample>>()
         for (sample in wallPoints) {
             val prevChain = chains.lastOrNull()
             val prevPt = prevChain?.lastOrNull()
-            if (prevPt != null && hypot((sample.wx - prevPt.wx).toDouble(), (sample.wz - prevPt.wz).toDouble()) < 1.35) {
+            val isAdjacentRay = prevPt != null && (sample.rayIndex - prevPt.rayIndex) <= 2
+            val splitAtCorner = prevPt != null && (prevPt.rayIndex until sample.rayIndex).any { cornerGapAfterRay.getOrElse(it) { false } }
+            val stepWorld = if (prevPt != null) hypot((sample.wx - prevPt.wx).toDouble(), (sample.wz - prevPt.wz).toDouble()) else 99.0
+
+            val breaksLineDirection = if (prevChain != null && prevChain.size >= 2) {
+                val p0 = prevChain.first()
+                val pLast = prevChain.last()
+                val curAng = Math.toDegrees(atan2((pLast.wz - p0.wz).toDouble(), (pLast.wx - p0.wx).toDouble())).toFloat()
+                val nextAng = Math.toDegrees(atan2((sample.wz - pLast.wz).toDouble(), (sample.wx - pLast.wx).toDouble())).toFloat()
+                var delta = abs(curAng - nextAng) % 180f
+                if (delta > 90f) delta = 180f - delta
+                delta > 34f
+            } else false
+
+            if (prevPt != null && isAdjacentRay && !splitAtCorner && !breaksLineDirection && stepWorld < 0.95) {
                 prevChain.add(sample)
             } else {
                 chains.add(mutableListOf(sample))
@@ -336,13 +415,12 @@ class VideoSpatialMapper {
                 val dx = last.wx - first.wx
                 val dz = last.wz - first.wz
                 val len = hypot(dx.toDouble(), dz.toDouble()).toFloat()
-                if (len >= 0.45f) {
-                    // Snap gently to nearest 90-degree architectural axis when within 24 degrees
+                if (len >= 0.42f) {
                     val rawAngleDeg = Math.toDegrees(atan2(dz.toDouble(), dx.toDouble())).toFloat()
                     val snappedAngle = snapWallAngleDeg(rawAngleDeg)
                     val cx = (first.wx + last.wx) / 2f
                     val cz = (first.wz + last.wz) / 2f
-                    val segLen = len.coerceIn(0.65f, 2.20f)
+                    val segLen = len.coerceIn(0.60f, 2.35f)
                     val seg = buildSpatialWallSegment(
                         cx = cx,
                         cz = cz,
@@ -353,9 +431,9 @@ class VideoSpatialMapper {
                         activeRoom = activeRoom,
                         bitmap = bitmap,
                         normBox = RectF(
-                            chain.minOf { it.normX }.let { (it - 0.05f).coerceIn(0f, 0.9f) },
+                            chain.minOf { it.normX }.let { (it - 0.04f).coerceIn(0f, 0.9f) },
                             (chain.minOf { it.seamY } - 0.36f).coerceIn(0.06f, 0.7f),
-                            chain.maxOf { it.normX }.let { (it + 0.05f).coerceIn(0.1f, 1f) },
+                            chain.maxOf { it.normX }.let { (it + 0.04f).coerceIn(0.1f, 1f) },
                             chain.maxOf { it.seamY }.coerceIn(0.25f, 0.94f),
                         ),
                         texturesDir = texturesDir,
@@ -363,22 +441,21 @@ class VideoSpatialMapper {
                     wallSegments[seg.id] = seg
                 }
             } else if (chain.size == 1 && chain[0].hasStrongEdge) {
-                // Single crisp side wall hit (common in tight corridors where left/right wall occupies 1 ray)
                 val s = chain[0]
                 val facingWallRot = snapWallAngleDeg(Object3DTracker.snapToCardinal(s.rayYawDeg).wallRotY)
                 val seg = buildSpatialWallSegment(
                     cx = s.wx,
                     cz = s.wz,
-                    width = 0.85f,
+                    width = 0.75f,
                     rotYDeg = facingWallRot,
                     colorHex = s.colorHex,
                     ambientIntensity = ambientIntensity,
                     activeRoom = activeRoom,
                     bitmap = bitmap,
                     normBox = RectF(
-                        (s.normX - 0.08f).coerceIn(0f, 0.84f),
-                        (s.seamY - 0.38f).coerceIn(0.06f, 0.68f),
-                        (s.normX + 0.08f).coerceIn(0.16f, 1f),
+                        (s.normX - 0.06f).coerceIn(0f, 0.88f),
+                        (s.seamY - 0.36f).coerceIn(0.06f, 0.68f),
+                        (s.normX + 0.06f).coerceIn(0.12f, 1f),
                         s.seamY.coerceIn(0.28f, 0.94f),
                     ),
                     texturesDir = texturesDir,
@@ -387,20 +464,23 @@ class VideoSpatialMapper {
             }
         }
 
-        // 6. Compute concise Portuguese real-time corridor cue for the HUD
-        val leftHits = rayHits.take(2)
-        val centerHits = rayHits.subList(2.coerceAtMost(rayHits.size), 5.coerceAtMost(rayHits.size))
-        val rightHits = rayHits.takeLast(2)
-        val centerOpen = centerHits.any { it.isOpenCorridor || it.distanceMeters > 2.6f }
-        val leftOpen = leftHits.any { it.isOpenCorridor || it.distanceMeters > 2.5f }
-        val rightOpen = rightHits.any { it.isOpenCorridor || it.distanceMeters > 2.5f }
+        // 6. Corridor geometry signature (converging side baseboard slopes + opposing close walls / L-turn)
+        val corridorSig = computeCorridorSignal(rayHits)
+
+        val leftHits = rayHits.take(3)
+        val centerHits = rayHits.drop(3).take(5)
+        val rightHits = rayHits.takeLast(3)
+        val centerOpen = centerHits.any { it.isOpenCorridor || it.distanceMeters > 2.4f }
+        val leftOpen = leftHits.any { it.isOpenCorridor || it.distanceMeters > 2.4f }
+        val rightOpen = rightHits.any { it.isOpenCorridor || it.distanceMeters > 2.4f }
         val centerMinDist = centerHits.minOfOrNull { it.distanceMeters } ?: 3f
 
         val hint = when {
+            corridorSig >= 0.62f -> "Corredor detectado"
+            seamCorners.isNotEmpty() -> "Quina detectada"
+            !centerOpen && centerMinDist < 1.9f && leftOpen && !rightOpen -> "Curva à esquerda"
+            !centerOpen && centerMinDist < 1.9f && rightOpen && !leftOpen -> "Curva à direita"
             centerOpen && leftOpen && rightOpen -> "Ambiente amplo"
-            !centerOpen && centerMinDist < 1.85f && leftOpen && !rightOpen -> "Curva à esquerda"
-            !centerOpen && centerMinDist < 1.85f && rightOpen && !leftOpen -> "Curva à direita"
-            centerOpen && (!leftOpen || !rightOpen) -> "Corredor à frente"
             !centerOpen && centerMinDist < 2.2f -> "Parede a ${String.format("%.1f", centerMinDist)}m"
             else -> "Mapeando ao vivo..."
         }
@@ -409,18 +489,47 @@ class VideoSpatialMapper {
             timestampMs = nowMs,
             floorTiles = floorTiles.values.toList(),
             wallSegments = wallSegments.values.toList(),
+            seamCorners = seamCorners,
             pointCloud = cloudPoints,
             visualForwardMeters = visualForward,
             rayHits = rayHits,
+            corridorSignal = corridorSig,
             sceneHintPt = hint,
         )
     }
 
     /**
-     * Lightweight radial optical-flow divergence estimator:
-     * When walking forward down a corridor while holding the phone steady, the outer border
-     * pixels change faster than the center vanishing point, and yaw rotation is minimal.
-     * Returns an estimated forward displacement in meters (0f if stationary or merely turning).
+     * Detects corridor geometry directly from the 11-ray floor-wall seam profile:
+     * - Converging perspective baseboards (left rays' seam rises moving right, right rays' seam falls moving right)
+     * - Close flanking left/right walls (< 1.95m) with open center or L-turn aperture ahead
+     */
+    private fun computeCorridorSignal(rayHits: List<VideoRayHit>): Float {
+        if (rayHits.size < 7) return 0f
+        val left = rayHits.take(3)
+        val center = rayHits.drop(3).take(5)
+        val right = rayHits.takeLast(3)
+
+        val leftMin = left.minOf { it.distanceMeters }
+        val rightMin = right.minOf { it.distanceMeters }
+        val centerMax = center.maxOf { it.distanceMeters }
+        val centerOpen = center.any { it.isOpenCorridor || it.distanceMeters > 2.35f }
+
+        // Diagonal baseboard convergence check: left seam goes UP (smaller normY) toward center,
+        // right seam goes UP toward center (v-perspective hallway)
+        val leftConverge = left.first().seamNormY - left.last().seamNormY
+        val rightConverge = right.last().seamNormY - right.first().seamNormY
+
+        var score = 0f
+        if (leftMin < 1.95f && rightMin < 1.95f && centerMax > max(leftMin, rightMin) + 0.55f) score += 0.45f
+        if (leftConverge > 0.035f && rightConverge > 0.035f) score += 0.35f
+        if (centerOpen && (leftMin < 2.0f || rightMin < 2.0f)) score += 0.25f
+        if (leftMin + rightMin in 0.9f..3.6f && centerMax > 2.2f) score += 0.20f
+        return score.coerceIn(0f, 1f)
+    }
+
+    /**
+     * Stabilized radial optical-flow divergence estimator:
+     * Requires 2 consecutive consistent peripheral-flow frames so handheld tremor never triggers false motion.
      */
     private fun estimateVisualForwardMotion(
         curr: FloatArray,
@@ -437,11 +546,11 @@ class VideoSpatialMapper {
 
         if (prev == null || prev.size != curr.size || prevYaw.isNaN()) return 0f
 
-        // Compute wrapped yaw rotation delta — ignore pure panning/turning in place!
         var dYaw = abs(yawDegrees - prevYaw) % 360f
         if (dYaw > 180f) dYaw = 360f - dYaw
-        if (dYaw > 6.5f || abs(pitchDegrees) > 45f) {
-            motionAccumulator *= 0.4f
+        if (dYaw > 5.5f || abs(pitchDegrees) > 45f) {
+            motionAccumulator *= 0.35f
+            consecutiveFlowFrames = 0
             return 0f
         }
 
@@ -451,7 +560,7 @@ class VideoSpatialMapper {
             for (x in 2 until gw - 2 step 2) {
                 val i = y * gw + x
                 val d = abs(curr[i] - prev[i])
-                val isCenter = x in (gw * 0.34f).toInt()..(gw * 0.66f).toInt() &&
+                val isCenter = x in (gw * 0.35f).toInt()..(gw * 0.65f).toInt() &&
                     y in (gh * 0.28f).toInt()..(gh * 0.66f).toInt()
                 if (isCenter) {
                     centerDiff += d; centerCnt++
@@ -462,18 +571,21 @@ class VideoSpatialMapper {
         }
         val avgOuter = if (outerCnt > 0) outerDiff / outerCnt else 0f
         val avgCenter = if (centerCnt > 0) centerDiff / centerCnt else 0f
-        // Pure forward translation yields stronger peripheral flow than center vanishing point
-        val flowScore = (avgOuter - avgCenter * 0.35f).coerceAtLeast(0f)
+        val flowScore = (avgOuter - avgCenter * 0.42f).coerceAtLeast(0f)
 
-        if (flowScore in 0.032f..0.24f && avgOuter > 0.042f) {
-            motionAccumulator += (flowScore * 1.45f).coerceAtMost(0.18f)
+        if (flowScore in 0.036f..0.22f && avgOuter > 0.048f) {
+            consecutiveFlowFrames++
+            if (consecutiveFlowFrames >= 2) {
+                motionAccumulator += (flowScore * 1.35f).coerceAtMost(0.16f)
+            }
         } else {
-            motionAccumulator *= 0.7f
+            consecutiveFlowFrames = 0
+            motionAccumulator *= 0.65f
         }
 
-        return if (motionAccumulator >= 0.22f && nowMs - lastMotionPulseMs >= 320L) {
+        return if (motionAccumulator >= 0.24f && nowMs - lastMotionPulseMs >= 360L) {
             lastMotionPulseMs = nowMs
-            val step = motionAccumulator.coerceIn(0.18f, 0.38f)
+            val step = motionAccumulator.coerceIn(0.16f, 0.34f)
             motionAccumulator = 0f
             step
         } else {
@@ -539,15 +651,13 @@ class VideoSpatialMapper {
         val alongBin = if (isHorizontal) (cx / WALL_ALONG_BIN).roundToInt() else (cz / WALL_ALONG_BIN).roundToInt()
         val wallId = "vw_${orientKey}_${perpBin}_${alongBin}"
 
-        val snappedCx = if (isHorizontal) alongBin * WALL_ALONG_BIN else perpBin * WALL_PERP_BIN
-        val snappedCz = if (isHorizontal) perpBin * WALL_PERP_BIN else alongBin * WALL_ALONG_BIN
         val snappedRot = if (isHorizontal) 0f else 90f
-        val halfW = max(width, WALL_ALONG_BIN) / 2f
+        // Preserve continuous refined world center (ArchitecturalMeshEngine fuses & aligns collinear/parallel walls)
+        val halfW = max(width, 0.70f) / 2f
         val rad = Math.toRadians(snappedRot.toDouble())
         val dx = cos(rad).toFloat() * halfW
         val dz = sin(rad).toFloat() * halfW
 
-        // Save cropped real wall texture only sparingly (check if file exists to avoid re-encoding every frame)
         val texPath = texturesDir?.let { dir ->
             val target = File(dir, "$wallId.jpg")
             if (target.exists()) {
@@ -566,25 +676,25 @@ class VideoSpatialMapper {
         return CapturedPlaneSegment(
             id = wallId,
             kind = SurfaceKind.WALL,
-            centerX = round2(snappedCx),
+            centerX = round2(cx),
             centerY = 1.25f,
-            centerZ = round2(snappedCz),
+            centerZ = round2(cz),
             normalX = if (isHorizontal) 0f else 1f,
             normalY = 0f,
             normalZ = if (isHorizontal) 1f else 0f,
-            widthMeters = round2(max(width, WALL_ALONG_BIN + 0.08f)),
+            widthMeters = round2(max(width, 0.70f)),
             heightMeters = 2.50f,
             rotationYDegrees = snappedRot,
             polygonXZ = listOf(
-                Point2D(round2(snappedCx - dx), round2(snappedCz - dz)),
-                Point2D(round2(snappedCx + dx), round2(snappedCz + dz)),
+                Point2D(round2(cx - dx), round2(cz - dz)),
+                Point2D(round2(cx + dx), round2(cz + dz)),
             ),
             dominantColorHex = colorHex,
             roughness = 0.78f,
             texturePath = texPath,
             lightIntensity = ambientIntensity,
             roomName = activeRoom,
-            wallSide = null, // IMPORTANT: spatial grid IDs never overwrite parallel corridor walls!
+            wallSide = null,
         )
     }
 
@@ -611,7 +721,21 @@ class VideoSpatialMapper {
         return if (cnt == 0) "#CBD5E1" else SpatialCatalog.toColorHex((sr / cnt).toInt(), (sg / cnt).toInt(), (sb / cnt).toInt())
     }
 
+    private data class RawRayResult(
+        val idx: Int,
+        val normX: Float,
+        val seamNormY: Float,
+        val distMeters: Float,
+        val isOpenCorridor: Boolean,
+        val hasStrongEdge: Boolean,
+        val wColor: String,
+        val fColor: String,
+        val sx: Int,
+        val bestSeamY: Int,
+    )
+
     private data class RayWallSample(
+        val rayIndex: Int,
         val wx: Float,
         val wz: Float,
         val dist: Float,
@@ -623,13 +747,13 @@ class VideoSpatialMapper {
     )
 
     companion object {
-        private const val GRID_W = 63
-        private const val GRID_H = 84
-        private const val NUM_RAYS = 7
+        private const val GRID_W = 77
+        private const val GRID_H = 96
+        private const val NUM_RAYS = 11
         const val TILE_SIZE = 0.65f
-        private const val WALL_PERP_BIN = 0.55f
-        private const val WALL_ALONG_BIN = 0.85f
-        private const val MAX_RAY_DISTANCE = 4.20f
+        private const val WALL_PERP_BIN = 0.72f
+        private const val WALL_ALONG_BIN = 0.90f
+        private const val MAX_RAY_DISTANCE = 4.40f
 
         private fun round2(v: Float): Float = (v * 100f).roundToInt() / 100f
     }
