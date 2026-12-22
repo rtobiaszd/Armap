@@ -23,10 +23,13 @@
     <string name="label_height">Altura</string>
     <string name="label_wifi_heatmap">Sinal Wi-Fi</string>
     <string name="scanning_auto_label">Lendo ambiente…</string>
-    <string name="ar_unavailable_title">ARCore indisponível</string>
-    <string name="ar_unavailable_short">Este dispositivo não possui Google Play Services for AR instalado ou compatível. O mapeamento real exige câmera com suporte a ARCore.</string>
-    <string name="model_missing_short">Sem modelo .tflite em assets/: usando geometria ARCore + profundidade + cores reais da câmera.</string>
+    <string name="ar_unavailable_title">Modo Câmera + Sensores</string>
+    <string name="ar_unavailable_short">ARCore não está disponível neste aparelho. Usando câmera real, giroscópio, acelerômetro, luz e Wi-Fi para mapear o ambiente.</string>
+    <string name="model_missing_short">Sem modelo .tflite em assets/: mapeando superfícies, cores e texturas reais pelos sensores e câmera.</string>
     <string name="permission_needed_title">Acesso à câmera e localização</string>
     <string name="permission_needed_body">Necessário para capturar geometria, texturas reais e sinal Wi-Fi do ambiente localmente, sem internet.</string>
-    <string name="scan_empty_warning">Nenhum dado espacial capturado ainda. Mova a câmera lentamente pelo cômodo.</string>
+    <string name="scan_empty_warning">Nenhum dado espacial capturado ainda. Gire o celular lentamente ou dê alguns passos pelo cômodo.</string>
+    <string name="engine_arcore_label">ARCore</string>
+    <string name="engine_universal_label">Câmera + Sensores</string>
+    <string name="btn_capture_surface">Capturar ponto</string>
 </resources>

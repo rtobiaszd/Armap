@@ -8,10 +8,10 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- Note: required="true" as requested; ARCore fallback handled gracefully at runtime in emulator -->
+    <!-- ARCore é opcional: usado automaticamente quando disponível; caso contrário usa CameraX + Sensores -->
     <uses-feature
         android:name="android.hardware.camera.ar"
-        android:required="true" />
+        android:required="false" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -31,7 +31,7 @@
 
         <meta-data
             android:name="com.google.ar.core"
-            android:value="required"
+            android:value="optional"
             tools:replace="android:value" />
 
         <activity

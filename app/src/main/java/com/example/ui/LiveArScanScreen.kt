@@ -2,10 +2,17 @@ package com.example.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -33,9 +40,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -72,16 +79,23 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.ai.AmbientLightData
 import com.example.ai.FrameDetection2D
 import com.example.ai.Object3DTracker
+import com.example.ai.RealFrameSnapshot
 import com.example.ai.TrackerStatus
 import com.example.model.CapturedPlaneSegment
 import com.example.model.Point3D
 import com.example.model.ScannedObject3D
 import com.example.model.SpatialCatalog
+import com.example.model.SurfaceKind
 import com.example.model.WifiPoint
+import com.example.sensor.UniversalSensorEngine
+import com.example.sensor.UniversalSensorPose
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.BlueprintGrid
@@ -105,6 +119,10 @@ import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
 import io.github.sceneview.rememberNodes
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+import kotlin.math.cos
+import kotlin.math.sin
 
 @Composable
 fun LiveArScanScreen(
@@ -134,6 +152,9 @@ fun LiveArScanScreen(
         }
     }
     val trackerStatus by tracker.status.collectAsState()
+
+    val sensorEngine = remember(context) { UniversalSensorEngine(context) }
+    val universalPose by sensorEngine.pose.collectAsState()
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -166,6 +187,7 @@ fun LiveArScanScreen(
     LaunchedEffect(Unit) {
         tracker.initialize()
         checkArCoreAvailability()
+        sensorEngine.resetOrigin()
         if (!hasCameraPerm || !hasLocationPerm) {
             permLauncher.launch(
                 arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION)
@@ -177,37 +199,62 @@ fun LiveArScanScreen(
         viewModel.updateTrackerStatus(trackerStatus)
     }
 
+    // Activate universal IMU + step + light sensors automatically whenever ARCore is absent
+    DisposableEffect(uiState.arAvailable, hasCameraPerm) {
+        if (hasCameraPerm && !uiState.arAvailable) {
+            sensorEngine.start()
+        } else {
+            sensorEngine.stop()
+        }
+        onDispose { sensorEngine.stop() }
+    }
+
     DisposableEffect(Unit) {
         onDispose { tracker.release() }
     }
+
+    val isUsingArCore = hasCameraPerm && uiState.arAvailable
+    val isUsingUniversal = hasCameraPerm && !uiState.arAvailable
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(CanvasLight),
     ) {
-        // 1. Live ARCore Multi-Sensor Capture OR Honest Unsupported Diagnostic
-        if (hasCameraPerm && uiState.arAvailable) {
-            AutoArCameraLayer(
-                uiState = uiState,
-                tracker = tracker,
-                viewModel = viewModel,
-            )
-        } else {
-            HonestUnavailablePanel(
-                hasCameraPermission = hasCameraPerm,
-                arAvailable = uiState.arAvailable,
-                onRequestPermissions = {
-                    permLauncher.launch(
-                        arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION)
-                    )
-                },
-                onRecheckAr = { checkArCoreAvailability() },
-                onBack = viewModel::navigateBack,
-            )
+        // 1. Dual-Engine Live Camera:
+        //    - ARCore (when installed & supported)
+        //    - Universal CameraX + IMU + Light + Step + Wi-Fi (on ALL other Android devices!)
+        when {
+            isUsingArCore -> {
+                AutoArCameraLayer(
+                    uiState = uiState,
+                    tracker = tracker,
+                    viewModel = viewModel,
+                )
+            }
+
+            isUsingUniversal -> {
+                UniversalCameraSensorLayer(
+                    uiState = uiState,
+                    pose = universalPose,
+                    tracker = tracker,
+                    viewModel = viewModel,
+                )
+            }
+
+            else -> {
+                PermissionNeededPanel(
+                    onRequestPermissions = {
+                        permLauncher.launch(
+                            arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION)
+                        )
+                    },
+                    onBack = viewModel::navigateBack,
+                )
+            }
         }
 
-        // 2. Floating bounding labels on live MediaPipe AI detections
+        // 2. Floating bounding labels on live MediaPipe AI detections (both engines!)
         if (uiState.liveDetections.isNotEmpty()) {
             MinimalDetectionOverlay(
                 detections = uiState.liveDetections,
@@ -243,31 +290,42 @@ fun LiveArScanScreen(
             }
 
             LiveAutoStatusPill(
+                isUsingArCore = isUsingArCore,
                 activeRoom = uiState.activeRoom,
-                wallCount = uiState.wallPlanes.size,
                 objectCount = uiState.scannedObjects.size,
-                pointCount = uiState.pointCloudSamples.size,
-                isArActive = hasCameraPerm && uiState.arAvailable,
+                wallCount = uiState.wallPlanes.size,
+                hasCamera = hasCameraPerm,
             )
 
             Spacer(Modifier.size(48.dp))
         }
 
-        // Sensor telemetry pills while AR is active
-        if (hasCameraPerm && uiState.arAvailable) {
+        // Sensor telemetry pills reflecting the ACTUAL active engine
+        if (hasCameraPerm) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 66.dp, start = 16.dp, end = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(top = 66.dp, start = 12.dp, end = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                SensorChip(label = "Pisos ${uiState.floorPlanes.size}", active = uiState.floorPlanes.isNotEmpty())
-                SensorChip(label = "Paredes ${uiState.wallPlanes.size}", active = uiState.wallPlanes.isNotEmpty())
-                SensorChip(label = if (uiState.usedDepthApi) "Depth OK" else "Depth —", active = uiState.usedDepthApi)
+                if (isUsingArCore) {
+                    SensorChip(label = "ARCore", active = true)
+                    SensorChip(label = "Pisos ${uiState.floorPlanes.size}", active = uiState.floorPlanes.isNotEmpty())
+                    SensorChip(label = "Paredes ${uiState.wallPlanes.size}", active = uiState.wallPlanes.isNotEmpty())
+                    SensorChip(label = if (uiState.usedDepthApi) "Depth" else "Depth —", active = uiState.usedDepthApi)
+                } else {
+                    SensorChip(label = "Câmera+IMU", active = true)
+                    SensorChip(label = String.format(Locale.US, "%.0f°", universalPose.yawDegrees), active = universalPose.hasOrientationSensor)
+                    SensorChip(label = "Passos ${universalPose.stepCount}", active = universalPose.stepCount > 0)
+                    SensorChip(
+                        label = universalPose.ambientLux?.let { "${it.toInt()} lx" } ?: "Luz —",
+                        active = universalPose.hasLightSensor,
+                    )
+                }
                 SensorChip(
                     label = if (uiState.wifiReading.isConnected && uiState.wifiReading.rssiDbm != null) {
-                        "${uiState.wifiReading.rssiDbm} dBm"
+                        "${uiState.wifiReading.rssiDbm}dBm"
                     } else "Sem Wi-Fi",
                     active = uiState.wifiReading.isConnected,
                 )
@@ -276,7 +334,7 @@ fun LiveArScanScreen(
 
         // Discrete notice when optional .tflite model isn't bundled in assets/
         AnimatedVisibility(
-            visible = hasCameraPerm && uiState.arAvailable && uiState.trackerStatus is TrackerStatus.ModelMissing,
+            visible = hasCameraPerm && uiState.trackerStatus is TrackerStatus.ModelMissing,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
@@ -313,17 +371,17 @@ fun LiveArScanScreen(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 16.dp, bottom = 92.dp),
+                    .padding(end = 16.dp, bottom = 108.dp),
             )
         }
 
-        // 5. Floating Finish button (only when AR active)
-        if (hasCameraPerm && uiState.arAvailable) {
+        // 5. Floating Controls (both ARCore and Universal CameraX+Sensors modes!)
+        if (hasCameraPerm) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 24.dp, vertical = 20.dp)
+                    .padding(horizontal = 20.dp, vertical = 18.dp)
                     .fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -334,35 +392,89 @@ fun LiveArScanScreen(
                     border = BorderStroke(1.dp, HairlineBorder),
                 ) {
                     Text(
-                        text = "Toque em um móvel na câmera p/ capturar textura e medidas",
+                        text = if (isUsingArCore) {
+                            "Toque em um objeto na câmera p/ capturar textura e medidas"
+                        } else {
+                            "Gire 360° ou toque na câmera p/ capturar paredes e objetos"
+                        },
                         style = MonoMetricSmall.copy(fontSize = 10.sp),
                         color = InkSecondary,
+                        textAlign = TextAlign.Center,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
 
-                Button(
-                    onClick = viewModel::finishMappingAndOpenViewer,
-                    enabled = hasRealData,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = InkPrimary,
-                        contentColor = SurfaceWhite,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .testTag("finish_mapping_button"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = stringResource(R.string.btn_finish_mapping),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
+                    if (isUsingUniversal) {
+                        OutlinedButton(
+                            onClick = {
+                                val texturesDir = viewModel.activeTexturesDir()
+                                val seg = tracker.captureUniversalSector(
+                                    sectorId = "manual_${UUID.randomUUID().toString().take(8)}",
+                                    camX = universalPose.x,
+                                    camY = universalPose.y,
+                                    camZ = universalPose.z,
+                                    yawDegrees = universalPose.yawDegrees,
+                                    pitchDegrees = universalPose.pitchDegrees,
+                                    ambientIntensity = universalPose.ambientIntensity,
+                                    activeRoom = uiState.activeRoom,
+                                    texturesDir = texturesDir,
+                                )
+                                if (seg != null) {
+                                    viewModel.onCameraPoseUpdated(universalPose.x, universalPose.y, universalPose.z)
+                                    viewModel.applyRealSpatialSnapshot(
+                                        RealFrameSnapshot(
+                                            floors = if (seg.kind == SurfaceKind.FLOOR) listOf(seg) else emptyList(),
+                                            walls = if (seg.kind == SurfaceKind.WALL) listOf(seg) else emptyList(),
+                                            planeObjects = emptyList(),
+                                            pointCloudSamples = emptyList(),
+                                            ambientLight = AmbientLightData(universalPose.ambientIntensity, "#FFFFFF"),
+                                            usedDepthApi = false,
+                                            trackingFloorY = 0f,
+                                        ),
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = SurfaceGlassLight,
+                                contentColor = InkPrimary,
+                            ),
+                            modifier = Modifier
+                                .height(56.dp)
+                                .testTag("capture_surface_button"),
+                        ) {
+                            Icon(Icons.Filled.CameraAlt, stringResource(R.string.btn_capture_surface), modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    Button(
+                        onClick = viewModel::finishMappingAndOpenViewer,
+                        enabled = hasRealData,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = InkPrimary,
+                            contentColor = SurfaceWhite,
                         ),
-                    )
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(56.dp)
+                            .testTag("finish_mapping_button"),
+                    ) {
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.btn_finish_mapping),
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -378,20 +490,20 @@ private fun SensorChip(label: String, active: Boolean) {
     ) {
         Text(
             text = label,
-            style = MonoMetricSmall.copy(fontSize = 10.sp),
+            style = MonoMetricSmall.copy(fontSize = 9.5.sp),
             color = if (active) InkPrimary else InkSecondary,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }
 
 @Composable
 private fun LiveAutoStatusPill(
+    isUsingArCore: Boolean,
     activeRoom: String,
-    wallCount: Int,
     objectCount: Int,
-    pointCount: Int,
-    isArActive: Boolean,
+    wallCount: Int,
+    hasCamera: Boolean,
 ) {
     val infinite = rememberInfiniteTransition(label = "dot")
     val alpha by infinite.animateFloat(
@@ -415,19 +527,203 @@ private fun LiveAutoStatusPill(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background((if (isArActive) AccentBlue else InkSecondary).copy(alpha = alpha)),
+                    .background((if (isUsingArCore) AccentBlue else AccentEmerald).copy(alpha = alpha)),
             )
             Text(
-                text = if (!isArActive) {
-                    "Sensor AR inativo"
-                } else if (wallCount > 0 || objectCount > 0 || pointCount > 0) {
-                    "$activeRoom · $objectCount obj · $pointCount pts"
+                text = if (!hasCamera) {
+                    "Permissão necessária"
+                } else if (wallCount > 0 || objectCount > 0) {
+                    "$activeRoom · $wallCount par · $objectCount obj"
                 } else {
                     stringResource(R.string.scanning_auto_label)
                 },
                 style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp),
                 color = InkPrimary,
             )
+        }
+    }
+}
+
+/**
+ * Universal NON-ARCore engine: CameraX live preview + ImageAnalysis + RotationVector +
+ * LinearAcceleration Step Dead-Reckoning + Light Sensor + Wi-Fi + Real JPEG Texture Sweep.
+ */
+@Composable
+private fun UniversalCameraSensorLayer(
+    uiState: ScanUiState,
+    pose: UniversalSensorPose,
+    tracker: Object3DTracker,
+    viewModel: ScanViewModel,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    val texturesDir = remember(uiState.activeScanId) { viewModel.activeTexturesDir() }
+    val capturedSectors = remember(uiState.activeScanId) { mutableSetOf<String>() }
+    var lastAutoSweepMs by remember { mutableStateOf(0L) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose { cameraExecutor.shutdown() }
+    }
+
+    // Update trajectory & real Wi-Fi on every real step or sensor update
+    LaunchedEffect(pose.x, pose.z, pose.stepCount) {
+        viewModel.onCameraPoseUpdated(pose.x, pose.y, pose.z)
+    }
+
+    // Automatic 360° real wall & floor texture sweep as the user rotates the phone
+    LaunchedEffect(pose.yawDegrees, pose.pitchDegrees, pose.stepCount) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAutoSweepMs < 650L) return@LaunchedEffect
+
+        val yawBucket = ((pose.yawDegrees / 36f).toInt()) % 10
+        val posBucketX = (pose.x / 1.5f).toInt()
+        val posBucketZ = (pose.z / 1.5f).toInt()
+        val kindTag = if (pose.pitchDegrees < -25f) "fl" else "wl"
+        val sectorKey = "${kindTag}_${posBucketX}_${posBucketZ}_$yawBucket"
+
+        if (sectorKey !in capturedSectors) {
+            val seg = tracker.captureUniversalSector(
+                sectorId = sectorKey,
+                camX = pose.x,
+                camY = pose.y,
+                camZ = pose.z,
+                yawDegrees = pose.yawDegrees,
+                pitchDegrees = pose.pitchDegrees,
+                ambientIntensity = pose.ambientIntensity,
+                activeRoom = uiState.activeRoom,
+                texturesDir = texturesDir,
+            )
+            if (seg != null) {
+                capturedSectors.add(sectorKey)
+                lastAutoSweepMs = now
+                viewModel.applyRealSpatialSnapshot(
+                    RealFrameSnapshot(
+                        floors = if (seg.kind == SurfaceKind.FLOOR) listOf(seg) else emptyList(),
+                        walls = if (seg.kind == SurfaceKind.WALL) listOf(seg) else emptyList(),
+                        planeObjects = emptyList(),
+                        pointCloudSamples = emptyList(),
+                        ambientLight = AmbientLightData(pose.ambientIntensity, "#FFFFFF"),
+                        usedDepthApi = false,
+                        trackingFloorY = 0f,
+                    ),
+                )
+            }
+        }
+
+        // Fuse live MediaPipe detections (if .tflite exists) using real IMU angles
+        uiState.liveDetections.forEach { det ->
+            tracker.estimateObject3DFromAngles(
+                detection = det,
+                camX = pose.x,
+                camY = pose.y,
+                camZ = pose.z,
+                yawDegrees = pose.yawDegrees,
+                pitchDegrees = pose.pitchDegrees,
+                activeRoom = uiState.activeRoom,
+                texturesDir = texturesDir,
+            )?.let { obj ->
+                viewModel.registerDetectedObject3D(obj)
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(pose.x, pose.z, pose.yawDegrees, pose.pitchDegrees, uiState.activeRoom) {
+                detectTapGestures { tap ->
+                    val captured = tracker.captureObjectAtTapUniversal(
+                        screenX = tap.x,
+                        screenY = tap.y,
+                        viewWidth = size.width.toFloat(),
+                        viewHeight = size.height.toFloat(),
+                        camX = pose.x,
+                        camY = pose.y,
+                        camZ = pose.z,
+                        yawDegrees = pose.yawDegrees,
+                        pitchDegrees = pose.pitchDegrees,
+                        activeRoom = uiState.activeRoom,
+                        texturesDir = texturesDir,
+                    )
+                    if (captured != null) {
+                        viewModel.registerDetectedObject3D(captured)
+                    }
+                }
+            },
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                val previewView = PreviewView(ctx).apply {
+                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                }
+                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                cameraProviderFuture.addListener({
+                    runCatching {
+                        val cameraProvider = cameraProviderFuture.get()
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                            .also { imgAnalysis ->
+                                imgAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                                    runCatching {
+                                        val bmp = imageProxy.toBitmap()
+                                        val rotDeg = imageProxy.imageInfo.rotationDegrees.toFloat()
+                                        val upright = if (rotDeg != 0f) {
+                                            val m = Matrix().apply { postRotate(rotDeg) }
+                                            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
+                                                if (it !== bmp) bmp.recycle()
+                                            }
+                                        } else bmp
+                                        tracker.analyzeBitmap(upright)
+                                        upright.recycle()
+                                    }
+                                    imageProxy.close()
+                                }
+                            }
+
+                        cameraProvider.unbindAll()
+                        cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview,
+                            analysis,
+                        )
+                    }.onFailure { err ->
+                        cameraError = err.localizedMessage ?: "Câmera indisponível"
+                    }
+                }, ContextCompat.getMainExecutor(ctx))
+                previewView
+            },
+        )
+
+        // Subtle center reticle for accurate tap-to-capture
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val c = Offset(size.width / 2f, size.height / 2f)
+            drawCircle(SurfaceWhite.copy(alpha = 0.7f), radius = 14.dp.toPx(), center = c, style = Stroke(1.5.dp.toPx()))
+            drawCircle(AccentEmerald, radius = 2.5.dp.toPx(), center = c)
+        }
+
+        cameraError?.let { err ->
+            Surface(
+                color = SurfaceWhite,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                modifier = Modifier.align(Alignment.Center).padding(24.dp),
+            ) {
+                Text(
+                    text = "Erro ao abrir câmera: $err",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkPrimary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
         }
     }
 }
@@ -506,10 +802,8 @@ private fun AutoArCameraLayer(
                         }
                     }
 
-                    // 1. Sample camera RGB image & run MediaPipe (if .tflite bundled)
                     tracker.analyzeFrame(frame)
 
-                    // 2. Periodically fuse ARCore planes + walls + point cloud + depth + real camera textures
                     val now = SystemClock.uptimeMillis()
                     if (now - lastSnapshotMs >= 650L) {
                         lastSnapshotMs = now
@@ -525,7 +819,6 @@ private fun AutoArCameraLayer(
                         viewModel.applyRealSpatialSnapshot(snapshot)
                     }
 
-                    // 3. Fuse live MediaPipe 2D detections into 3D space with Depth + real RGB textures
                     uiState.liveDetections.forEach { det ->
                         tracker.estimateObject3DFromFrame(
                             detection = det,
@@ -624,7 +917,6 @@ private fun LiveMiniMapCard(
                 size.height / 2f + (wz - cz) * scale,
             )
 
-            // Real floor polygons
             floors.forEach { fl ->
                 if (fl.polygonXZ.size >= 3) {
                     val path = Path().apply {
@@ -641,7 +933,6 @@ private fun LiveMiniMapCard(
                 }
             }
 
-            // Real trajectory line
             if (trajectory.size >= 2) {
                 val path = Path().apply {
                     val f = mapPt(trajectory[0].x, trajectory[0].z)
@@ -654,7 +945,6 @@ private fun LiveMiniMapCard(
                 drawPath(path, AccentBlue.copy(alpha = 0.5f), style = Stroke(1.5.dp.toPx()))
             }
 
-            // Real Wi-Fi markers
             wifiPoints.forEach { pt ->
                 drawCircle(
                     color = SpatialCatalog.signalColor(pt.rssiDbm).copy(alpha = 0.7f),
@@ -663,11 +953,10 @@ private fun LiveMiniMapCard(
                 )
             }
 
-            // Real walls
             walls.forEach { wall ->
                 val rad = Math.toRadians(wall.rotationYDegrees.toDouble())
-                val dx = kotlin.math.cos(rad).toFloat() * wall.widthMeters / 2f
-                val dz = kotlin.math.sin(rad).toFloat() * wall.widthMeters / 2f
+                val dx = cos(rad).toFloat() * wall.widthMeters / 2f
+                val dz = sin(rad).toFloat() * wall.widthMeters / 2f
                 drawLine(
                     color = WallOuter,
                     start = mapPt(wall.centerX - dx, wall.centerZ - dz),
@@ -676,7 +965,6 @@ private fun LiveMiniMapCard(
                 )
             }
 
-            // Real objects with captured colors
             objects.forEach { obj ->
                 val p = mapPt(obj.x, obj.z)
                 val w = (obj.widthMeters * scale).coerceAtLeast(6f)
@@ -693,21 +981,10 @@ private fun LiveMiniMapCard(
 }
 
 @Composable
-private fun HonestUnavailablePanel(
-    hasCameraPermission: Boolean,
-    arAvailable: Boolean,
+private fun PermissionNeededPanel(
     onRequestPermissions: () -> Unit,
-    onRecheckAr: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val infinite = rememberInfiniteTransition(label = "pulse")
-    val sweep by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing), RepeatMode.Restart),
-        label = "sweep",
-    )
-
     Box(modifier = Modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawRect(CanvasLight)
@@ -722,10 +999,6 @@ private fun HonestUnavailablePanel(
                 drawLine(BlueprintGrid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                 y += step
             }
-            val rc = Offset(size.width / 2f, size.height * 0.44f)
-            val maxR = minOf(size.width, size.height) * 0.30f
-            drawCircle(AccentBlue.copy(alpha = 0.08f), maxR, rc, style = Stroke(1.5f))
-            drawCircle(AccentBlue.copy(alpha = (1f - sweep) * 0.22f), maxR * sweep, rc, style = Stroke(2f))
         }
 
         Surface(
@@ -741,59 +1014,34 @@ private fun HonestUnavailablePanel(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (!hasCameraPermission) {
-                    Text(
-                        text = stringResource(R.string.permission_needed_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = InkPrimary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = stringResource(R.string.permission_needed_body),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = InkSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Button(
-                        onClick = onRequestPermissions,
-                        colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = SurfaceWhite),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("grant_permissions_button"),
-                    ) {
-                        Text(stringResource(R.string.btn_grant_permissions))
-                    }
-                } else if (!arAvailable) {
-                    Text(
-                        text = stringResource(R.string.ar_unavailable_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = InkPrimary,
-                    )
-                    Text(
-                        text = stringResource(R.string.ar_unavailable_short),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = InkSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Button(
-                        onClick = onRecheckAr,
-                        colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = SurfaceWhite),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("recheck_ar_button"),
-                    ) {
-                        Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.btn_recheck_ar))
-                    }
-                    OutlinedButton(
-                        onClick = onBack,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                    ) {
-                        Text(stringResource(R.string.btn_back), color = InkPrimary)
-                    }
+                Text(
+                    text = stringResource(R.string.permission_needed_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = InkPrimary,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = stringResource(R.string.permission_needed_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = onRequestPermissions,
+                    colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = SurfaceWhite),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("grant_permissions_button"),
+                ) {
+                    Text(stringResource(R.string.btn_grant_permissions))
+                }
+                OutlinedButton(
+                    onClick = onBack,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(stringResource(R.string.btn_back), color = InkPrimary)
                 }
             }
         }

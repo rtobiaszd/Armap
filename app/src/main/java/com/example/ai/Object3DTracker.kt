@@ -216,6 +216,41 @@ class Object3DTracker(
     }
 
     /**
+     * Universal non-ARCore frame feed (from CameraX ImageAnalysis).
+     * Stores the live RGB frame for real JPEG texture cropping AND runs MediaPipe if .tflite exists.
+     */
+    fun analyzeBitmap(bitmap: Bitmap, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
+        val now = SystemClock.uptimeMillis()
+        val needInference = objectDetector != null &&
+            (now - lastInferenceMs.get() >= minIntervalMs) &&
+            isProcessing.compareAndSet(false, true)
+        val needTextureSample = (now - lastSurfaceSampleMs.get() >= 250L)
+
+        if (!needInference && !needTextureSample) return
+
+        try {
+            lastFrameWidth = bitmap.width
+            lastFrameHeight = bitmap.height
+
+            val old = lastCameraBitmap
+            val stableCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            lastCameraBitmap = stableCopy
+            old?.recycle()
+            lastSurfaceSampleMs.set(now)
+
+            if (needInference) {
+                val mpCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                val mpImage = BitmapImageBuilder(mpCopy).build()
+                val monotonicTs = maxOf(now, lastInferenceMs.get() + 1L)
+                lastInferenceMs.set(monotonicTs)
+                objectDetector?.detectAsync(mpImage, monotonicTs)
+            }
+        } catch (_: Throwable) {
+            if (needInference) isProcessing.set(false)
+        }
+    }
+
+    /**
      * Cross-references ALL live ARCore signals in a single pass:
      * - Tracked horizontal planes (real floor height + real elevated table/bed/counter objects)
      * - Tracked vertical planes (real walls with real RGB colors & cropped camera textures)
@@ -597,6 +632,246 @@ class Object3DTracker(
             captureSource = "TOQUE_AR",
         )
     }.getOrNull()
+
+    /**
+     * Non-ARCore real wall/floor sector capture from CameraX live RGB frame + IMU heading/pitch.
+     * - Level view (pitch in -25°..35°): projects a real textured wall segment along yaw.
+     * - Downward view (pitch < -25°): projects a real textured floor patch onto floor plane.
+     */
+    fun captureUniversalSector(
+        sectorId: String,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        ambientIntensity: Float,
+        activeRoom: String,
+        texturesDir: File?,
+    ): CapturedPlaneSegment? {
+        val camBitmap = lastCameraBitmap ?: return null
+        val yawRad = Math.toRadians(yawDegrees.toDouble())
+        val sinY = kotlin.math.sin(yawRad).toFloat()
+        val cosY = kotlin.math.cos(yawRad).toFloat()
+
+        return if (pitchDegrees < -25f) {
+            val downAngle = Math.toRadians((-pitchDegrees).toDouble()).coerceIn(0.30, 1.35)
+            val dist = (camY / kotlin.math.tan(downAngle)).toFloat().coerceIn(0.65f, 3.60f)
+            val fx = camX + sinY * dist
+            val fz = camZ - cosY * dist
+            val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
+                bitmap = camBitmap,
+                centerU = camBitmap.width / 2f,
+                centerV = camBitmap.height / 2f,
+                patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.24f,
+                texturesDir = texturesDir,
+                fileKey = "ufloor_$sectorId",
+            ) ?: return null
+
+            val half = 0.70f
+            CapturedPlaneSegment(
+                id = sectorId,
+                kind = SurfaceKind.FLOOR,
+                centerX = round2(fx),
+                centerY = 0f,
+                centerZ = round2(fz),
+                normalX = 0f,
+                normalY = 1f,
+                normalZ = 0f,
+                widthMeters = 1.40f,
+                heightMeters = 1.40f,
+                rotationYDegrees = round2(yawDegrees),
+                polygonXZ = listOf(
+                    Point2D(round2(fx - half), round2(fz - half)),
+                    Point2D(round2(fx + half), round2(fz - half)),
+                    Point2D(round2(fx + half), round2(fz + half)),
+                    Point2D(round2(fx - half), round2(fz + half)),
+                ),
+                dominantColorHex = appearance.dominantColorHex,
+                roughness = appearance.roughness,
+                texturePath = appearance.texturePath,
+                lightIntensity = ambientIntensity,
+                roomName = activeRoom,
+            )
+        } else if (pitchDegrees in -25f..35f) {
+            val wallDist = 2.05f
+            val wx = camX + sinY * wallDist
+            val wz = camZ - cosY * wallDist
+            val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
+                bitmap = camBitmap,
+                centerU = camBitmap.width / 2f,
+                centerV = camBitmap.height / 2f,
+                patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.26f,
+                texturesDir = texturesDir,
+                fileKey = "uwall_$sectorId",
+            ) ?: return null
+
+            val halfW = 0.75f
+            val perpX = cosY * halfW
+            val perpZ = sinY * halfW
+            CapturedPlaneSegment(
+                id = sectorId,
+                kind = SurfaceKind.WALL,
+                centerX = round2(wx),
+                centerY = 1.25f,
+                centerZ = round2(wz),
+                normalX = -sinY,
+                normalY = 0f,
+                normalZ = cosY,
+                widthMeters = 1.50f,
+                heightMeters = 2.50f,
+                rotationYDegrees = round2(yawDegrees),
+                polygonXZ = listOf(
+                    Point2D(round2(wx - perpX), round2(wz - perpZ)),
+                    Point2D(round2(wx + perpX), round2(wz + perpZ)),
+                ),
+                dominantColorHex = appearance.dominantColorHex,
+                roughness = appearance.roughness,
+                texturePath = appearance.texturePath,
+                lightIntensity = ambientIntensity,
+                roomName = activeRoom,
+            )
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Projects a live MediaPipe detection into 3D space on non-ARCore devices using
+     * IMU heading (yaw), tilt (pitch), and pinhole size scaling + real camera texture crop.
+     */
+    fun estimateObject3DFromAngles(
+        detection: FrameDetection2D,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        activeRoom: String,
+        texturesDir: File?,
+    ): ScannedObject3D? = runCatching {
+        val camBitmap = lastCameraBitmap ?: return null
+        val box = detection.boundingBox
+        val imgW = detection.imageWidth.coerceAtLeast(1).toFloat()
+        val imgH = detection.imageHeight.coerceAtLeast(1).toFloat()
+        val cat = detection.category
+
+        // Approximate pinhole distance using known category typical height vs apparent box height
+        val boxFracH = (box.height() / imgH).coerceIn(0.10f, 0.92f)
+        val estDist = (cat.defaultHeight / (boxFracH * 0.95f)).coerceIn(0.85f, 4.80f)
+
+        // Offset yaw horizontally based on box center X inside ~60° horizontal FOV
+        val normX = (box.centerX() / imgW) - 0.5f
+        val objYawRad = Math.toRadians((yawDegrees + normX * 58f).toDouble())
+        val ox = camX + kotlin.math.sin(objYawRad).toFloat() * estDist
+        val oz = camZ - kotlin.math.cos(objYawRad).toFloat() * estDist
+
+        val boxFracW = (box.width() / imgW).coerceIn(0.10f, 0.95f)
+        val estW = (estDist * boxFracW * 1.05f).coerceIn(cat.minWidth, cat.maxWidth)
+        val estH = (estDist * boxFracH * 0.95f).coerceIn(cat.minHeight, cat.maxHeight)
+        val estD = (cat.defaultDepth * (estW / cat.defaultWidth)).coerceIn(cat.defaultDepth * 0.7f, cat.defaultDepth * 1.3f)
+
+        val id = UUID.randomUUID().toString()
+        val bmpBox = RectF(
+            box.left * (camBitmap.width / imgW),
+            box.top * (camBitmap.height / imgH),
+            box.right * (camBitmap.width / imgW),
+            box.bottom * (camBitmap.height / imgH),
+        )
+        val appearance = SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "ump_$id")
+
+        ScannedObject3D(
+            id = id,
+            category = cat,
+            displayName = cat.displayNamePt,
+            confidence = detection.confidence,
+            x = round2(ox),
+            y = 0f,
+            z = round2(oz),
+            rotationYDegrees = round2((yawDegrees + 180f) % 360f),
+            widthMeters = round2(estW),
+            depthMeters = round2(estD),
+            heightMeters = round2(estH),
+            roomName = activeRoom,
+            detectionCount = 1,
+            dominantColorHex = appearance?.dominantColorHex,
+            secondaryColorHex = appearance?.secondaryColorHex,
+            roughness = appearance?.roughness ?: 0.65f,
+            texturePath = appearance?.texturePath,
+            captureSource = "CAMERAX+MEDIAPIPE",
+        )
+    }.getOrNull()
+
+    /**
+     * Allows user on ANY phone (no ARCore required) to tap directly on a real object in the live
+     * CameraX feed to crop its real JPEG texture & RGB colors and place it in 3D via IMU angles.
+     */
+    fun captureObjectAtTapUniversal(
+        screenX: Float,
+        screenY: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        activeRoom: String,
+        texturesDir: File?,
+    ): ScannedObject3D? {
+        val camBitmap = lastCameraBitmap ?: return null
+        val normX = (screenX / viewWidth.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val normY = (screenY / viewHeight.coerceAtLeast(1f)).coerceIn(0f, 1f)
+
+        val yawOffsetDeg = (normX - 0.5f) * 58f
+        val pitchOffsetDeg = (0.5f - normY) * 44f
+        val totalPitchDeg = (pitchDegrees + pitchOffsetDeg).coerceIn(-80f, 35f)
+        val dist = if (totalPitchDeg < -8f) {
+            val downRad = Math.toRadians((-totalPitchDeg).toDouble()).coerceIn(0.16, 1.35)
+            ((camY - 0.35f).coerceAtLeast(0.4f) / kotlin.math.tan(downRad)).toFloat().coerceIn(0.85f, 3.80f)
+        } else {
+            1.85f
+        }
+
+        val objYawRad = Math.toRadians((yawDegrees + yawOffsetDeg).toDouble())
+        val ox = camX + kotlin.math.sin(objYawRad).toFloat() * dist
+        val oz = camZ - kotlin.math.cos(objYawRad).toFloat() * dist
+
+        val id = UUID.randomUUID().toString()
+        val u = normX * camBitmap.width
+        val v = normY * camBitmap.height
+        val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
+            bitmap = camBitmap,
+            centerU = u,
+            centerV = v,
+            patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.14f,
+            texturesDir = texturesDir,
+            fileKey = "utap_$id",
+        )
+
+        val approxH = if (totalPitchDeg > 5f) 1.45f else 0.78f
+        val cat = inferCategoryFromDimensions(0.75f, 0.65f, approxH)
+        return ScannedObject3D(
+            id = id,
+            category = cat,
+            displayName = cat.displayNamePt,
+            confidence = 0.75f,
+            x = round2(ox),
+            y = 0f,
+            z = round2(oz),
+            rotationYDegrees = round2((yawDegrees + 180f) % 360f),
+            widthMeters = 0.75f,
+            depthMeters = 0.65f,
+            heightMeters = approxH,
+            roomName = activeRoom,
+            detectionCount = 1,
+            dominantColorHex = appearance?.dominantColorHex,
+            secondaryColorHex = appearance?.secondaryColorHex,
+            roughness = appearance?.roughness ?: 0.65f,
+            texturePath = appearance?.texturePath,
+            captureSource = "CAMERAX+SENSORES",
+        )
+    }
 
     fun release() {
         runCatching { objectDetector?.close() }
