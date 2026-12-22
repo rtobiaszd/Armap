@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RoomScan 3D</string>
+    <string name="app_title_full">RoomScan Offline 3D</string>
+    <string name="offline_badge">100% OFFLINE</string>
+    <string name="tab_floor_plan">Planta 2D</string>
+    <string name="tab_model_3d">Maquete 3D</string>
+    <string name="btn_simulate_offline">Modo Simulação Offline</string>
+    <string name="btn_generate_model">Gerar Planta 2D &amp; Modelo 3D</string>
+    <string name="btn_export_json">Exportar JSON</string>
+    <string name="btn_back_scanner">Voltar ao Scanner</string>
+    <string name="btn_pin_furniture">Fixar Móvel</string>
+    <string name="btn_add_sample">Capturar Ponto Wi-Fi</string>
+    <string name="btn_clear_scan">Limpar</string>
+    <string name="btn_grant_permissions">Conceder Permissões</string>
+    <string name="label_wifi_heatmap">Mapa de Calor Wi-Fi</string>
+    <string name="label_total_area">Área Total</string>
+    <string name="label_rooms">Cômodos</string>
+    <string name="label_furniture">Móveis</string>
+    <string name="label_points">Pontos Wi-Fi</string>
+    <string name="label_mesh_advice">Recomendação Mesh Local</string>
+    <string name="model_missing_warning">Modelo efficientdet_lite0.tflite ausente em assets/. Detector em espera — você pode usar o Modo Simulação ou fixar móveis manualmente.</string>
+    <string name="ar_unavailable_warning">ARCore não disponível neste dispositivo. Use o Modo Simulação Offline para explorar a Planta 2D e a Maquete 3D.</string>
+    <string name="permission_rationale_title">Permissões Necessárias</string>
+    <string name="permission_rationale_body">O RoomScan precisa da Câmera (ARCore e detecção local) e Localização (leitura nativa de RSSI/SSID Wi-Fi). Nenhum dado sai do seu aparelho.</string>
+    <string name="export_share_title">Compartilhar reconstrução RoomScan JSON</string>
+    <string name="export_saved_toast">Arquivo JSON salvo em filesDir e pronto para compartilhar.</string>
+    <string name="export_error_toast">Falha ao exportar JSON local.</string>
+</resources>

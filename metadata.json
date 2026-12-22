@@ -1,0 +1,6 @@
+{
+  "name": "RoomScan Offline 3D",
+  "description": "Scanner espacial offline com ARCore, visão computacional local, telemetria Wi-Fi, planta baixa 2D cotada e maquete 3D interativa.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
