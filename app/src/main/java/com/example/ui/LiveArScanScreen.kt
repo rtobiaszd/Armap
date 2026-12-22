@@ -168,11 +168,20 @@ fun LiveArScanScreen(
 
     LaunchedEffect(Unit) {
         tracker.initialize()
-        val availability = runCatching { ArCoreApk.getInstance().checkAvailability(context) }.getOrNull()
-        val supported = availability == ArCoreApk.Availability.SUPPORTED_INSTALLED ||
-            availability == ArCoreApk.Availability.SUPPORTED_APK_TOO_OLD ||
-            availability == ArCoreApk.Availability.SUPPORTED_NOT_INSTALLED
-        viewModel.setArAvailable(supported)
+        val isArCorePackageInstalled = runCatching {
+            context.packageManager.getPackageInfo("com.google.ar.core", 0)
+            true
+        }.getOrDefault(false)
+
+        val isSupportedInstalled = if (isArCorePackageInstalled) {
+            runCatching {
+                ArCoreApk.getInstance().checkAvailability(context) ==
+                    ArCoreApk.Availability.SUPPORTED_INSTALLED
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        viewModel.setArAvailable(isSupportedInstalled)
 
         if (!hasCameraPerm || !hasLocationPerm) {
             permLauncher.launch(

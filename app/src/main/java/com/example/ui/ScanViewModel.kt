@@ -41,7 +41,7 @@ data class ScanUiState(
     val scannedObjects: List<ScannedObject3D> = emptyList(),
     val liveDetections: List<FrameDetection2D> = emptyList(),
     val trackerStatus: TrackerStatus = TrackerStatus.Idle,
-    val arAvailable: Boolean = true,
+    val arAvailable: Boolean = false,
     val isDemoMode: Boolean = false,
     val showHeatmap: Boolean = true,
     val project: FullScanProject? = null,
