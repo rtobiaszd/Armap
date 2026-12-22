@@ -7,12 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.ai.FrameDetection2D
 import com.example.ai.Object3DTracker
 import com.example.ai.TrackerStatus
+import com.example.domain.AutoRoomClassifier
 import com.example.domain.LocalRoomBuilder
 import com.example.export.ObjMeshExporter
 import com.example.model.FullScanProject
-import com.example.model.ObjectCategory
 import com.example.model.ScannedObject3D
-import com.example.model.SpatialCatalog
 import com.example.model.WifiPoint
 import com.example.sensor.WifiMonitor
 import com.example.sensor.WifiReading
@@ -21,18 +20,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.UUID
 import kotlin.math.sqrt
 
 enum class ScreenRoute {
+    Home,
     LiveArScan,
     ProjectViewer,
     SingleObjectInspector,
 }
 
 data class ScanUiState(
-    val currentRoute: ScreenRoute = ScreenRoute.LiveArScan,
-    val activeRoom: String = SpatialCatalog.defaultRooms.first(),
+    val currentRoute: ScreenRoute = ScreenRoute.Home,
+    val activeRoom: String = "Sala",
     val wifiReading: WifiReading = WifiReading(),
     val cameraX: Float = 0f,
     val cameraY: Float = 1.2f,
@@ -43,7 +42,7 @@ data class ScanUiState(
     val trackerStatus: TrackerStatus = TrackerStatus.Idle,
     val arAvailable: Boolean = false,
     val isDemoMode: Boolean = false,
-    val showHeatmap: Boolean = true,
+    val showHeatmap: Boolean = false,
     val project: FullScanProject? = null,
     val selectedObjectId: String? = null,
     val inspectedObjectId: String? = null,
@@ -77,10 +76,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(arAvailable = available) }
     }
 
-    fun selectRoom(roomName: String) {
-        _uiState.update { it.copy(activeRoom = roomName) }
-    }
-
     fun updateTrackerStatus(status: TrackerStatus) {
         _uiState.update { it.copy(trackerStatus = status) }
     }
@@ -89,28 +84,36 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(liveDetections = detections) }
     }
 
+    fun startNewMapping() {
+        lastWifiX = null
+        lastWifiZ = null
+        _uiState.update {
+            it.copy(
+                currentRoute = ScreenRoute.LiveArScan,
+                wifiPoints = emptyList(),
+                scannedObjects = emptyList(),
+                liveDetections = emptyList(),
+                project = null,
+                selectedObjectId = null,
+                inspectedObjectId = null,
+                hiddenObjectIds = emptySet(),
+                isDemoMode = false,
+                activeRoom = "Sala",
+            )
+        }
+    }
+
     fun onCameraPoseUpdated(x: Float, y: Float, z: Float): WifiPoint? {
-        _uiState.update { it.copy(cameraX = x, cameraY = y, cameraZ = z) }
+        val currentRoom = AutoRoomClassifier.inferActiveRoomAt(x, z, _uiState.value.scannedObjects)
+        _uiState.update { it.copy(cameraX = x, cameraY = y, cameraZ = z, activeRoom = currentRoom) }
+
         val px = lastWifiX
         val pz = lastWifiZ
         if (px != null && pz != null) {
             val dist = sqrt((x - px) * (x - px) + (z - pz) * (z - pz))
             if (dist < WIFI_STEP_METERS) return null
         }
-        return recordWifiPoint(x, y, z)
-    }
 
-    fun captureManualWifiPoint(): WifiPoint {
-        val st = _uiState.value
-        val idx = st.wifiPoints.size
-        val x = if (st.arAvailable) st.cameraX else (idx % 4) * 0.9f
-        val y = if (st.arAvailable) st.cameraY else 1.2f
-        val z = if (st.arAvailable) st.cameraZ else (idx / 4) * 1.1f
-        _uiState.update { it.copy(cameraX = x, cameraY = y, cameraZ = z) }
-        return recordWifiPoint(x, y, z)
-    }
-
-    private fun recordWifiPoint(x: Float, y: Float, z: Float): WifiPoint {
         val st = _uiState.value
         val pt = WifiPoint(
             x = x,
@@ -118,7 +121,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             z = z,
             rssiDbm = st.wifiReading.rssiDbm,
             band = st.wifiReading.band,
-            roomName = st.activeRoom,
+            roomName = currentRoom,
         )
         lastWifiX = x
         lastWifiZ = z
@@ -129,37 +132,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     fun registerDetectedObject3D(candidate: ScannedObject3D) {
         _uiState.update { st ->
             val merged = Object3DTracker.mergeWithSpatialNms(st.scannedObjects, candidate)
-            val addedNew = merged.size > st.scannedObjects.size
+            val reclassified = AutoRoomClassifier.autoAssignRooms(merged)
+            val activeRoom = AutoRoomClassifier.inferActiveRoomAt(st.cameraX, st.cameraZ, reclassified)
             st.copy(
-                scannedObjects = merged,
-                toastMessage = if (addedNew) {
-                    "${candidate.displayName} mapeado em ${candidate.roomName}."
-                } else {
-                    null
-                },
+                scannedObjects = reclassified,
+                activeRoom = activeRoom,
             )
         }
-    }
-
-    fun addManualObject(category: ObjectCategory) {
-        val st = _uiState.value
-        val idx = st.scannedObjects.size
-        val obj = ScannedObject3D(
-            id = UUID.randomUUID().toString(),
-            category = category,
-            displayName = category.displayNamePt,
-            confidence = 1.0f,
-            x = if (st.arAvailable) st.cameraX else (idx % 3) * 1.3f,
-            y = 0f,
-            z = if (st.arAvailable) st.cameraZ else (idx / 3) * 1.4f,
-            rotationYDegrees = 0f,
-            widthMeters = category.defaultWidth,
-            depthMeters = category.defaultDepth,
-            heightMeters = category.defaultHeight,
-            roomName = st.activeRoom,
-            detectionCount = 1,
-        )
-        registerDetectedObject3D(obj)
     }
 
     fun loadDemoHouseAndOpenViewer() {
@@ -174,7 +153,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 hiddenObjectIds = emptySet(),
                 viewerTab = 0,
                 currentRoute = ScreenRoute.ProjectViewer,
-                toastMessage = "Casa Demo carregada: ${demo.rooms.size} cômodos e ${demo.objects.size} objetos 3D.",
             )
         }
     }
@@ -185,9 +163,14 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             loadDemoHouseAndOpenViewer()
             return
         }
-        val built = LocalRoomBuilder.buildProject(st.wifiPoints, st.scannedObjects)
+        val autoObjects = AutoRoomClassifier.autoAssignRooms(st.scannedObjects)
+        val autoWifi = st.wifiPoints.map { pt ->
+            pt.copy(roomName = AutoRoomClassifier.inferActiveRoomAt(pt.x, pt.z, autoObjects))
+        }
+        val built = LocalRoomBuilder.buildProject(autoWifi, autoObjects)
         _uiState.update { current ->
             current.copy(
+                scannedObjects = autoObjects,
                 project = built,
                 selectedObjectId = null,
                 viewerTab = 0,
@@ -233,26 +216,10 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { st ->
             when (st.currentRoute) {
                 ScreenRoute.SingleObjectInspector -> st.copy(currentRoute = ScreenRoute.ProjectViewer)
-                ScreenRoute.ProjectViewer -> st.copy(currentRoute = ScreenRoute.LiveArScan)
-                ScreenRoute.LiveArScan -> st
+                ScreenRoute.ProjectViewer -> st.copy(currentRoute = ScreenRoute.Home)
+                ScreenRoute.LiveArScan -> st.copy(currentRoute = ScreenRoute.Home)
+                ScreenRoute.Home -> st
             }
-        }
-    }
-
-    fun clearScan() {
-        lastWifiX = null
-        lastWifiZ = null
-        _uiState.update {
-            it.copy(
-                wifiPoints = emptyList(),
-                scannedObjects = emptyList(),
-                project = null,
-                selectedObjectId = null,
-                inspectedObjectId = null,
-                hiddenObjectIds = emptySet(),
-                isDemoMode = false,
-                toastMessage = "Escaneamento limpo.",
-            )
         }
     }
 
@@ -261,8 +228,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 toastMessage = result.fold(
-                    onSuccess = { f -> "Modelo .OBJ salvo: ${f.name}" },
-                    onFailure = { e -> "Erro ao exportar .OBJ: ${e.localizedMessage}" },
+                    onSuccess = { f -> "Exportado: ${f.name}" },
+                    onFailure = { e -> "Erro: ${e.localizedMessage}" },
                 )
             )
         }
@@ -274,8 +241,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 toastMessage = result.fold(
-                    onSuccess = { f -> "Casa completa .OBJ salva: ${f.name}" },
-                    onFailure = { e -> "Erro ao exportar casa .OBJ: ${e.localizedMessage}" },
+                    onSuccess = { f -> "Exportado: ${f.name}" },
+                    onFailure = { e -> "Erro: ${e.localizedMessage}" },
                 )
             )
         }

@@ -26,16 +26,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.HomeScreen
 import com.example.ui.LiveArScanScreen
 import com.example.ui.ProjectViewerScreen
 import com.example.ui.ScanViewModel
 import com.example.ui.ScreenRoute
 import com.example.ui.SingleObject3DInspectorScreen
-import com.example.ui.theme.BackgroundAbyss
-import com.example.ui.theme.CyanAccent
+import com.example.ui.theme.CanvasLight
+import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.RoomScanTheme
-import com.example.ui.theme.SurfaceElevated
-import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.SurfaceWhite
 
 class MainActivity : ComponentActivity() {
 
@@ -44,8 +44,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
-            navigationBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
+            statusBarStyle = SystemBarStyle.light(Color.Transparent.toArgb(), Color.Transparent.toArgb()),
+            navigationBarStyle = SystemBarStyle.light(Color.Transparent.toArgb(), Color.Transparent.toArgb()),
         )
 
         setContent {
@@ -60,20 +60,19 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Scaffold(
-                    containerColor = BackgroundAbyss,
+                    containerColor = CanvasLight,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = {
                         SnackbarHost(
                             hostState = snackbarHostState,
                             modifier = Modifier
                                 .navigationBarsPadding()
-                                .padding(bottom = 12.dp),
+                                .padding(bottom = 16.dp),
                         ) { data ->
                             Snackbar(
                                 snackbarData = data,
-                                containerColor = SurfaceElevated,
-                                contentColor = TextPrimary,
-                                actionColor = CyanAccent,
+                                containerColor = InkPrimary,
+                                contentColor = SurfaceWhite,
                             )
                         }
                     },
@@ -81,14 +80,21 @@ class MainActivity : ComponentActivity() {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(BackgroundAbyss),
+                            .background(CanvasLight),
                     ) {
                         Crossfade(
                             targetState = uiState.currentRoute,
-                            animationSpec = tween(durationMillis = 220),
+                            animationSpec = tween(durationMillis = 200),
                             label = "route_transition",
                         ) { route ->
                             when (route) {
+                                ScreenRoute.Home -> {
+                                    HomeScreen(
+                                        onStartMapping = viewModel::startNewMapping,
+                                        onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                    )
+                                }
+
                                 ScreenRoute.LiveArScan -> {
                                     LiveArScanScreen(uiState = uiState, viewModel = viewModel)
                                 }
@@ -102,7 +108,10 @@ class MainActivity : ComponentActivity() {
                                             viewModel = viewModel,
                                         )
                                     } else {
-                                        LiveArScanScreen(uiState = uiState, viewModel = viewModel)
+                                        HomeScreen(
+                                            onStartMapping = viewModel::startNewMapping,
+                                            onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                        )
                                     }
                                 }
 
@@ -119,7 +128,10 @@ class MainActivity : ComponentActivity() {
                                             onExportObj = { viewModel.exportObjectObj(this@MainActivity, it) },
                                         )
                                     } else {
-                                        LiveArScanScreen(uiState = uiState, viewModel = viewModel)
+                                        HomeScreen(
+                                            onStartMapping = viewModel::startNewMapping,
+                                            onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                        )
                                     }
                                 }
                             }

@@ -2,57 +2,74 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Technical Dark Mode Palette — RoomScan 3D Objects
-val BackgroundAbyss = Color(0xFF090D16)
-val SurfaceSlate = Color(0xFF121826)
-val SurfaceElevated = Color(0xFF1A2235)
-val SurfaceOverlay = Color(0xDE0E1422)
+// Light Minimalist Architectural Palette — RoomScan 3D
+val CanvasLight = Color(0xFFF7F8FA)
+val SurfaceWhite = Color(0xFFFFFFFF)
+val SurfaceSoft = Color(0xFFEEF1F6)
+val SurfaceGlassLight = Color(0xE8FFFFFF)
 
-val CyanAccent = Color(0xFF00E5FF)
-val CyanSoft = Color(0x2E00E5FF)
-val CyanDark = Color(0xFF00838F)
-val EmeraldAccent = Color(0xFF10B981)
-val EmeraldSoft = Color(0x2E10B981)
-val GridLine = Color(0xFF1A253A)
-val BorderHairline = Color(0xFF26344F)
+val InkPrimary = Color(0xFF0F172A)
+val InkSecondary = Color(0xFF64748B)
+val InkMuted = Color(0xFF94A3B8)
 
-val TextPrimary = Color(0xFFEBF2FC)
-val TextSecondary = Color(0xFF8FA3C0)
-val TextDim = Color(0xFF5D708E)
+val HairlineBorder = Color(0xFFE2E8F0)
+val BlueprintGrid = Color(0xFFE8EDF3)
 
-// Wi-Fi Signal Strength Semantics
-val SignalGood = Color(0xFF10B981)      // > -55 dBm (Emerald)
-val SignalMedium = Color(0xFFF59E0B)    // -55 to -70 dBm (Amber)
-val SignalWeak = Color(0xFFEF4444)      // < -70 dBm (Coral Red)
+val AccentBlue = Color(0xFF2563EB)
+val AccentBlueSoft = Color(0x1A2563EB)
+val AccentEmerald = Color(0xFF059669)
+val AccentEmeraldSoft = Color(0x1A059669)
 
-// Room Floor Plan Tints
-val RoomTintSala = Color(0xFF182A44)
-val RoomTintCozinha = Color(0xFF142E2E)
-val RoomTintQuarto = Color(0xFF212440)
-val RoomTintBanheiro = Color(0xFF132D3F)
+// Wi-Fi Signal Semantics
+val SignalGood = Color(0xFF059669)      // > -55 dBm
+val SignalMedium = Color(0xFFD97706)    // -55 to -70 dBm
+val SignalWeak = Color(0xFFDC2626)      // < -70 dBm
 
-// 3D Procedural Furniture Material Colors
-val SofaFabric = Color(0xFF33507A)
-val SofaCushion = Color(0xFF476FA6)
-val BedFrame = Color(0xFF4A3B32)
-val BedMattress = Color(0xFFDDE5F0)
-val BedPillow = Color(0xFFF5F8FC)
-val WoodTop = Color(0xFF8B6242)
-val WoodDark = Color(0xFF5C3E28)
-val ChairSeat = Color(0xFF3F5E7D)
-val TvPanel = Color(0xFF182030)
-val TvStand = Color(0xFF4E5B73)
-val FridgeBody = Color(0xFFB8C6D6)
+// Minimalist Architectural Floor Plan Tints
+val RoomTintSala = Color(0xFFF1F5F9)
+val RoomTintCozinha = Color(0xFFECFDF5)
+val RoomTintQuarto = Color(0xFFEFF6FF)
+val RoomTintBanheiro = Color(0xFFF0F9FF)
+
+// Furniture 3D Soft Scandinavian Materials
+val SofaFabric = Color(0xFF64748B)
+val SofaCushion = Color(0xFF7B8CA3)
+val BedFrame = Color(0xFF8C735B)
+val BedMattress = Color(0xFFF8FAFC)
+val BedPillow = Color(0xFFFFFFFF)
+val WoodTop = Color(0xFFC29B70)
+val WoodDark = Color(0xFF8A6A4B)
+val ChairSeat = Color(0xFF64748B)
+val TvPanel = Color(0xFF1E293B)
+val TvStand = Color(0xFF64748B)
+val FridgeBody = Color(0xFFCBD5E1)
 val FridgeHandle = Color(0xFF64748B)
-val WardrobeWood = Color(0xFF69503E)
-val PlantPot = Color(0xFF9C5B42)
+val WardrobeWood = Color(0xFFA98C6E)
+val PlantPot = Color(0xFFB57C63)
 val PlantFoliage = Color(0xFF10B981)
-val UnknownBlock = Color(0xFF475569)
+val UnknownBlock = Color(0xFF94A3B8)
 
-val FurnitureFill = Color(0xFF22334F)
-val FurnitureStroke = Color(0xFF00E5FF)
-val WallOuter = Color(0xFFD5E2F5)
-val WallInner = Color(0xFF8AA4C2)
-val DoorArc = Color(0xFF00E5FF)
-val WarningAmberBg = Color(0x2BF59E0B)
-val WarningAmberBorder = Color(0x88F59E0B)
+val FurnitureFill2D = Color(0xFFE2E8F0)
+val FurnitureStroke2D = Color(0xFF334155)
+val WallOuter = Color(0xFF1E293B)
+val WallInner = Color(0xFF475569)
+val DoorArc = Color(0xFF2563EB)
+
+// Soft legacy aliases for compatibility inside FurnitureMeshFactory / views
+val BackgroundAbyss = CanvasLight
+val SurfaceSlate = SurfaceWhite
+val SurfaceElevated = SurfaceSoft
+val SurfaceOverlay = SurfaceGlassLight
+val CyanAccent = AccentBlue
+val CyanSoft = AccentBlueSoft
+val EmeraldAccent = AccentEmerald
+val EmeraldSoft = AccentEmeraldSoft
+val GridLine = BlueprintGrid
+val BorderHairline = HairlineBorder
+val TextPrimary = InkPrimary
+val TextSecondary = InkSecondary
+val TextDim = InkMuted
+val FurnitureFill = FurnitureFill2D
+val FurnitureStroke = FurnitureStroke2D
+val WarningAmberBg = Color(0x1FD97706)
+val WarningAmberBorder = Color(0x55D97706)

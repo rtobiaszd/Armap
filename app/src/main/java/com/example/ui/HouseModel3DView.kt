@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.ViewInAr
@@ -29,6 +30,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,16 +56,13 @@ import com.example.model.FullScanProject
 import com.example.model.ScannedObject3D
 import com.example.model.SpatialCatalog
 import com.example.render3d.FurnitureMeshFactory
-import com.example.ui.theme.BackgroundAbyss
-import com.example.ui.theme.BorderHairline
-import com.example.ui.theme.CyanAccent
-import com.example.ui.theme.EmeraldAccent
+import com.example.ui.theme.AccentBlue
+import com.example.ui.theme.CanvasLight
+import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.InkPrimary
+import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.MonoMetricSmall
-import com.example.ui.theme.SurfaceOverlay
-import com.example.ui.theme.SurfaceSlate
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.WallOuter
+import com.example.ui.theme.SurfaceWhite
 import io.github.sceneview.Scene
 import io.github.sceneview.math.Position
 import io.github.sceneview.math.Size as SvSize
@@ -91,19 +90,20 @@ fun HouseModel3DView(
     onSelectObject: (String?) -> Unit,
     onHideObject: (String) -> Unit,
     onInspectIsolated: (String) -> Unit,
+    onExportObject: (ScannedObject3D) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var useFilament by remember { mutableStateOf(true) }
+    var useFilament by remember { mutableStateOf(false) } // Default clean light isometric orbit works everywhere smoothly, toggle to Filament 3D anytime
     val selectedObj = project.objects.firstOrNull { it.id == selectedObjectId }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(BackgroundAbyss)
+            .background(CanvasLight)
             .testTag("house_model_3d_view"),
     ) {
         if (useFilament) {
-            FilamentHouseScene(
+            FilamentLightHouseScene(
                 project = project,
                 showHeatmap = showHeatmap,
                 selectedObjectId = selectedObjectId,
@@ -111,7 +111,7 @@ fun HouseModel3DView(
                 onSelectObject = onSelectObject,
             )
         } else {
-            IsometricHouseOrbitView(
+            LightIsometricHouseView(
                 project = project,
                 showHeatmap = showHeatmap,
                 selectedObjectId = selectedObjectId,
@@ -120,12 +120,12 @@ fun HouseModel3DView(
             )
         }
 
-        // Renderer switch pill
+        // Minimal renderer toggle pill
         Surface(
             onClick = { useFilament = !useFilament },
-            color = SurfaceOverlay,
+            color = SurfaceWhite,
             shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, BorderHairline),
+            border = BorderStroke(1.dp, HairlineBorder),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(12.dp)
@@ -138,55 +138,54 @@ fun HouseModel3DView(
                 Icon(
                     imageVector = if (useFilament) Icons.Filled.ViewInAr else Icons.Filled.RotateRight,
                     contentDescription = "Alternar motor 3D",
-                    tint = CyanAccent,
-                    modifier = Modifier.size(18.dp),
+                    tint = AccentBlue,
+                    modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (useFilament) "Filament 3D" else "CAD Isométrico",
+                    text = if (useFilament) "Filament" else "Isométrico",
                     style = MonoMetricSmall,
-                    color = TextPrimary,
+                    color = InkPrimary,
                 )
             }
         }
 
-        // Hint pill when nothing selected
         if (selectedObj == null) {
             Surface(
-                color = SurfaceOverlay,
+                color = SurfaceWhite.copy(alpha = 0.92f),
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, BorderHairline),
+                border = BorderStroke(1.dp, HairlineBorder),
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(12.dp),
+                    .align(Alignment.BottomCenter)
+                    .padding(14.dp),
             ) {
                 Text(
-                    text = "Toque em um móvel p/ selecionar · Arraste p/ girar 360°",
+                    text = "Arraste p/ girar · Toque em um móvel p/ exportar",
                     style = MonoMetricSmall,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    color = InkSecondary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                 )
             }
         }
 
-        // Selected Object Floating Inspector Card
         AnimatedVisibility(
             visible = selectedObj != null,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(14.dp),
         ) {
             selectedObj?.let { obj ->
                 Surface(
-                    color = SurfaceSlate,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.5.dp, CyanAccent),
+                    color = SurfaceWhite,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    shadowElevation = 6.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -196,53 +195,53 @@ fun HouseModel3DView(
                             Column {
                                 Text(
                                     text = obj.displayName,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = TextPrimary,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = InkPrimary,
                                 )
                                 Text(
                                     text = String.format(
                                         Locale.US,
-                                        "%s · %.2fm × %.2fm × %.2fm",
+                                        "%s · %.2f × %.2f × %.2f m",
                                         obj.roomName,
                                         obj.widthMeters,
                                         obj.depthMeters,
                                         obj.heightMeters,
                                     ),
                                     style = MonoMetricSmall,
-                                    color = CyanAccent,
+                                    color = AccentBlue,
                                 )
                             }
                             Row {
-                                IconButton(
-                                    onClick = { onHideObject(obj.id) },
-                                    modifier = Modifier.testTag("hide_selected_object_button"),
-                                ) {
-                                    Icon(Icons.Filled.VisibilityOff, "Ocultar objeto", tint = TextSecondary)
+                                IconButton(onClick = { onHideObject(obj.id) }) {
+                                    Icon(Icons.Filled.VisibilityOff, "Ocultar", tint = InkSecondary)
                                 }
                                 IconButton(onClick = { onSelectObject(null) }) {
-                                    Icon(Icons.Filled.Close, "Fechar seleção", tint = TextSecondary)
+                                    Icon(Icons.Filled.Close, "Fechar", tint = InkSecondary)
                                 }
                             }
                         }
 
-                        Button(
-                            onClick = { onInspectIsolated(obj.id) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = EmeraldAccent,
-                                contentColor = BackgroundAbyss,
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("inspect_selected_object_button"),
-                        ) {
-                            Icon(Icons.Filled.OpenInFull, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.btn_inspect_isolated),
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onInspectIsolated(obj.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = SurfaceWhite),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("inspect_selected_object_button"),
+                            ) {
+                                Icon(Icons.Filled.OpenInFull, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.btn_inspect))
+                            }
+                            OutlinedButton(
+                                onClick = { onExportObject(obj) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("export_selected_object_button"),
+                            ) {
+                                Icon(Icons.Filled.Download, null, tint = InkPrimary, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(".OBJ", color = InkPrimary)
+                            }
                         }
                     }
                 }
@@ -252,7 +251,7 @@ fun HouseModel3DView(
 }
 
 @Composable
-private fun FilamentHouseScene(
+private fun FilamentLightHouseScene(
     project: FullScanProject,
     showHeatmap: Boolean,
     selectedObjectId: String?,
@@ -292,21 +291,20 @@ private fun FilamentHouseScene(
         val wallT = 0.11f
         val floorT = 0.08f
         val wallMat = materialLoader.createColorInstance(
-            color = WallOuter.copy(alpha = 0.40f),
-            metallic = 0.05f,
-            roughness = 0.5f,
+            color = Color(0xFFCBD5E1).copy(alpha = 0.55f),
+            metallic = 0.02f,
+            roughness = 0.6f,
         )
 
-        // Rooms: floor + 4 translucent perimeter walls
         project.rooms.forEach { room ->
             val rx = (room.originX + room.widthMeters / 2f) - cx
             val rz = (room.originZ + room.lengthMeters / 2f) - cz
             val floorColor = if (showHeatmap) {
-                SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.82f)
+                SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.65f)
             } else {
-                SpatialCatalog.roomTint(room.name)
+                Color(0xFFF1F5F9)
             }
-            val floorMat = materialLoader.createColorInstance(floorColor, metallic = 0.05f, roughness = 0.75f)
+            val floorMat = materialLoader.createColorInstance(floorColor, metallic = 0.0f, roughness = 0.85f)
             nodes.add(CubeNode(engine, SvSize(room.widthMeters, floorT, room.lengthMeters), Position(rx, -floorT / 2f, rz), materialInstance = floorMat))
             nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz - room.lengthMeters / 2f), materialInstance = wallMat))
             nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz + room.lengthMeters / 2f), materialInstance = wallMat))
@@ -314,39 +312,39 @@ private fun FilamentHouseScene(
             nodes.add(CubeNode(engine, SvSize(wallT, wallH, room.lengthMeters), Position(rx + room.widthMeters / 2f, wallH / 2f, rz), materialInstance = wallMat))
         }
 
-        // Composite realistic furniture models (independent & clickable via node.name = obj.id)
         project.objects.filter { it.id !in hiddenObjectIds }.forEach { obj ->
-            val furnitureNode = FurnitureMeshFactory.buildNode(
-                engine = engine,
-                materialLoader = materialLoader,
-                obj = obj,
-                worldOffsetX = cx,
-                worldOffsetZ = cz,
-                isSelected = obj.id == selectedObjectId,
-            )
-            nodes.add(furnitureNode)
-        }
-
-        // Wi-Fi floating spheres
-        project.wifiPoints.forEach { pt ->
-            val col = SpatialCatalog.signalColor(pt.rssiDbm)
             nodes.add(
-                SphereNode(
+                FurnitureMeshFactory.buildNode(
                     engine = engine,
-                    radius = 0.10f,
-                    center = Position(pt.x - cx, pt.y.coerceIn(0.6f, 1.8f), pt.z - cz),
-                    materialInstance = materialLoader.createColorInstance(col.copy(alpha = 0.85f), metallic = 0.2f, roughness = 0.2f),
+                    materialLoader = materialLoader,
+                    obj = obj,
+                    worldOffsetX = cx,
+                    worldOffsetZ = cz,
+                    isSelected = obj.id == selectedObjectId,
                 )
             )
+        }
+
+        if (showHeatmap) {
+            project.wifiPoints.forEach { pt ->
+                val col = SpatialCatalog.signalColor(pt.rssiDbm)
+                nodes.add(
+                    SphereNode(
+                        engine = engine,
+                        radius = 0.10f,
+                        center = Position(pt.x - cx, pt.y.coerceIn(0.6f, 1.8f), pt.z - cz),
+                        materialInstance = materialLoader.createColorInstance(col.copy(alpha = 0.85f), metallic = 0.1f, roughness = 0.3f),
+                    )
+                )
+            }
         }
         true
     }
 
     val gestureListener = rememberOnGestureListener(
         onSingleTapConfirmed = { _, node ->
-            val tappedId = node?.name ?: node?.parent?.name
-            val matchesObject = tappedId != null && project.objects.any { it.id == tappedId }
-            onSelectObject(if (matchesObject) tappedId else null)
+            val id = node?.name ?: node?.parent?.name
+            onSelectObject(if (id != null && project.objects.any { it.id == id }) id else null)
         }
     )
 
@@ -362,7 +360,7 @@ private fun FilamentHouseScene(
 }
 
 @Composable
-private fun IsometricHouseOrbitView(
+private fun LightIsometricHouseView(
     project: FullScanProject,
     showHeatmap: Boolean,
     selectedObjectId: String?,
@@ -396,6 +394,7 @@ private fun IsometricHouseOrbitView(
             },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRect(CanvasLight)
             projectedCenters.clear()
             if (project.rooms.isEmpty()) return@Canvas
 
@@ -408,10 +407,8 @@ private fun IsometricHouseOrbitView(
             val span = max(maxX - minX, maxZ - minZ).coerceAtLeast(3f)
             val scale = (min(size.width, size.height) * 0.56f / span) * zoom
 
-            val cosY = cos(yaw)
-            val sinY = sin(yaw)
-            val cosP = cos(pitch)
-            val sinP = sin(pitch)
+            val cosY = cos(yaw); val sinY = sin(yaw)
+            val cosP = cos(pitch); val sinP = sin(pitch)
 
             fun proj(wx: Float, wy: Float, wz: Float): Offset {
                 val x = wx - cx
@@ -424,19 +421,20 @@ private fun IsometricHouseOrbitView(
                 )
             }
 
-            // Room floors & walls
+            // Room slabs + clean pale translucent walls
             val wallH = 1.9f
             project.rooms.forEach { room ->
                 val x0 = room.originX; val x1 = room.originX + room.widthMeters
                 val z0 = room.originZ; val z1 = room.originZ + room.lengthMeters
-                val fc = if (showHeatmap) SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.45f) else SpatialCatalog.roomTint(room.name)
-                drawIsoQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x0, 0f, z1), fc, CyanAccent.copy(alpha = 0.45f))
-                val wf = WallOuter.copy(alpha = 0.12f)
-                val ws = WallOuter.copy(alpha = 0.42f)
-                drawIsoQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wf, ws)
-                drawIsoQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wf, ws)
-                drawIsoQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wf, ws)
-                drawIsoQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wf, ws)
+                val fc = if (showHeatmap) SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.28f) else SurfaceWhite
+                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x0, 0f, z1), fc, Color(0xFF94A3B8))
+
+                val wf = Color(0xFFE2E8F0).copy(alpha = 0.36f)
+                val ws = Color(0xFF94A3B8).copy(alpha = 0.58f)
+                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wf, ws)
+                drawLightQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wf, ws)
+                drawLightQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wf, ws)
+                drawLightQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wf, ws)
             }
 
             // Composite furniture parts
@@ -454,26 +452,27 @@ private fun IsometricHouseOrbitView(
                         val lz = part.centerZ + dz
                         return proj(obj.x + lx * cr - lz * sr, ly, obj.z + lx * sr + lz * cr)
                     }
-                    val fill = if (selected) CyanAccent.copy(alpha = 0.72f) else part.color.copy(alpha = 0.9f)
-                    val stroke = if (selected) CyanAccent else BackgroundAbyss.copy(alpha = 0.6f)
-                    drawIsoQuad(corner(-hx, hy, -hz), corner(hx, hy, -hz), corner(hx, hy, hz), corner(-hx, hy, hz), fill, stroke)
-                    drawIsoQuad(corner(-hx, -hy, hz), corner(hx, -hy, hz), corner(hx, hy, hz), corner(-hx, hy, hz), fill, stroke)
-                    drawIsoQuad(corner(hx, -hy, -hz), corner(hx, -hy, hz), corner(hx, hy, hz), corner(hx, hy, -hz), fill, stroke)
+                    val fill = if (selected) AccentBlue.copy(alpha = 0.72f) else part.color
+                    val stroke = if (selected) AccentBlue else Color(0xFF475569).copy(alpha = 0.45f)
+                    drawLightQuad(corner(-hx, hy, -hz), corner(hx, hy, -hz), corner(hx, hy, hz), corner(-hx, hy, hz), fill, stroke)
+                    drawLightQuad(corner(-hx, -hy, hz), corner(hx, -hy, hz), corner(hx, hy, hz), corner(-hx, hy, hz), fill.copy(alpha = 0.90f), stroke)
+                    drawLightQuad(corner(hx, -hy, -hz), corner(hx, -hy, hz), corner(hx, hy, hz), corner(hx, hy, -hz), fill.copy(alpha = 0.80f), stroke)
                 }
             }
 
-            // Wi-Fi points
-            project.wifiPoints.forEach { pt ->
-                val p = proj(pt.x, pt.y.coerceIn(0.6f, 1.8f), pt.z)
-                val c = SpatialCatalog.signalColor(pt.rssiDbm)
-                drawCircle(c.copy(alpha = 0.25f), 9.dp.toPx(), p)
-                drawCircle(c, 4.dp.toPx(), p)
+            if (showHeatmap) {
+                project.wifiPoints.forEach { pt ->
+                    val p = proj(pt.x, pt.y.coerceIn(0.6f, 1.8f), pt.z)
+                    val c = SpatialCatalog.signalColor(pt.rssiDbm)
+                    drawCircle(c.copy(alpha = 0.25f), 8.dp.toPx(), p)
+                    drawCircle(c, 4.dp.toPx(), p)
+                }
             }
         }
     }
 }
 
-private fun DrawScope.drawIsoQuad(a: Offset, b: Offset, c: Offset, d: Offset, fill: Color, stroke: Color) {
+private fun DrawScope.drawLightQuad(a: Offset, b: Offset, c: Offset, d: Offset, fill: Color, stroke: Color) {
     val path = Path().apply {
         moveTo(a.x, a.y); lineTo(b.x, b.y); lineTo(c.x, c.y); lineTo(d.x, d.y); close()
     }

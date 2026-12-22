@@ -40,13 +40,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,18 +53,15 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ScannedObject3D
 import com.example.render3d.FurnitureMeshFactory
-import com.example.ui.theme.BackgroundAbyss
-import com.example.ui.theme.BorderHairline
-import com.example.ui.theme.CyanAccent
-import com.example.ui.theme.EmeraldAccent
-import com.example.ui.theme.GridLine
+import com.example.ui.theme.AccentBlue
+import com.example.ui.theme.CanvasLight
+import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.InkPrimary
+import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.MonoMetricLarge
 import com.example.ui.theme.MonoMetricSmall
-import com.example.ui.theme.SurfaceElevated
-import com.example.ui.theme.SurfaceOverlay
-import com.example.ui.theme.SurfaceSlate
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.SurfaceSoft
+import com.example.ui.theme.SurfaceWhite
 import io.github.sceneview.Scene
 import io.github.sceneview.math.Position
 import io.github.sceneview.math.Size as SvSize
@@ -90,51 +85,46 @@ fun SingleObject3DInspectorScreen(
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
-    val context = LocalContext.current
-    var useFilament by remember { mutableStateOf(true) }
-    val partCount = remember(obj) { FurnitureMeshFactory.buildPartLayout(obj).size }
+    var useFilament by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(BackgroundAbyss)
+            .background(CanvasLight)
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Top Header Bar
+        // Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("inspector_back_button"),
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.btn_back), tint = TextPrimary)
+                IconButton(onClick = onBack, modifier = Modifier.testTag("inspector_back_button")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.btn_back), tint = InkPrimary)
                 }
                 Column {
                     Text(
                         text = obj.displayName,
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        color = TextPrimary,
+                        color = InkPrimary,
                     )
                     Text(
-                        text = "${obj.roomName.uppercase()} · ${obj.category.name} · $partCount MALHAS",
-                        style = MonoMetricSmall.copy(fontSize = 9.5.sp),
-                        color = CyanAccent,
+                        text = obj.roomName,
+                        style = MonoMetricSmall.copy(fontSize = 10.sp),
+                        color = InkSecondary,
                     )
                 }
             }
 
             Surface(
                 onClick = { useFilament = !useFilament },
-                color = SurfaceElevated,
+                color = SurfaceWhite,
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, BorderHairline),
+                border = BorderStroke(1.dp, HairlineBorder),
                 modifier = Modifier
                     .padding(end = 6.dp)
                     .testTag("inspector_toggle_renderer_button"),
@@ -146,140 +136,81 @@ fun SingleObject3DInspectorScreen(
                     Icon(
                         imageVector = if (useFilament) Icons.Filled.ViewInAr else Icons.Filled.RotateRight,
                         contentDescription = "Alternar motor 3D",
-                        tint = CyanAccent,
+                        tint = AccentBlue,
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (useFilament) "3D" else "CAD",
-                        style = MonoMetricSmall,
-                        color = TextPrimary,
-                    )
+                    Text(if (useFilament) "3D" else "CAD", style = MonoMetricSmall, color = InkPrimary)
                 }
             }
         }
 
-        // Isolated 3D Stage with 0.5m Floor Scale Grid
+        // Light Studio Stage with 0.5m Floor Grid
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(BackgroundAbyss)
                 .testTag("single_object_3d_stage"),
         ) {
             if (useFilament) {
-                IsolatedFilamentStage(obj = obj)
+                IsolatedLightFilamentStage(obj = obj)
             } else {
-                IsolatedIsometricStage(obj = obj)
+                IsolatedLightIsometricStage(obj = obj)
             }
 
             Surface(
-                color = SurfaceOverlay,
+                color = SurfaceWhite.copy(alpha = 0.92f),
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, BorderHairline),
+                border = BorderStroke(1.dp, HairlineBorder),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(12.dp),
+                    .padding(14.dp),
             ) {
                 Text(
-                    text = "GRADE: 1 quadrado = 0.50m",
+                    text = "Grade: 0.50m",
                     style = MonoMetricSmall,
-                    color = CyanAccent,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                )
-            }
-
-            Surface(
-                color = SurfaceOverlay,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, BorderHairline),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(12.dp),
-            ) {
-                Text(
-                    text = "Arraste p/ girar 360° · Pinça p/ zoom",
-                    style = MonoMetricSmall,
-                    color = TextSecondary,
+                    color = InkSecondary,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }
 
-        // Dimensions Callouts + Metadata + Export .OBJ CTA
+        // Clean White Dimensions & Export Sheet
         Surface(
-            color = SurfaceSlate,
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-            border = BorderStroke(1.dp, BorderHairline),
+            color = SurfaceWhite,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            border = BorderStroke(1.dp, HairlineBorder),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 18.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Width / Depth / Height Callout Cards
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    DimensionCard(
-                        label = stringResource(R.string.label_width),
-                        value = String.format(Locale.US, "%.2fm", obj.widthMeters),
-                        accent = CyanAccent,
-                        modifier = Modifier.weight(1f),
-                    )
-                    DimensionCard(
-                        label = stringResource(R.string.label_depth),
-                        value = String.format(Locale.US, "%.2fm", obj.depthMeters),
-                        accent = EmeraldAccent,
-                        modifier = Modifier.weight(1f),
-                    )
-                    DimensionCard(
-                        label = stringResource(R.string.label_height),
-                        value = String.format(Locale.US, "%.2fm", obj.heightMeters),
-                        accent = TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
+                    MinimalDimCard(stringResource(R.string.label_width), String.format(Locale.US, "%.2fm", obj.widthMeters), Modifier.weight(1f))
+                    MinimalDimCard(stringResource(R.string.label_depth), String.format(Locale.US, "%.2fm", obj.depthMeters), Modifier.weight(1f))
+                    MinimalDimCard(stringResource(R.string.label_height), String.format(Locale.US, "%.2fm", obj.heightMeters), Modifier.weight(1f))
                 }
 
-                // Technical Metadata row
-                val volume = obj.widthMeters * obj.depthMeters * obj.heightMeters
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = String.format(Locale.US, "VOL ≈ %.2f m³ · ROT %.0f°", volume, obj.rotationYDegrees),
-                        style = MonoMetricSmall,
-                        color = TextSecondary,
-                    )
-                    Text(
-                        text = "CONF ${(obj.confidence * 100).toInt()}% · ×${obj.detectionCount} frames",
-                        style = MonoMetricSmall,
-                        color = EmeraldAccent,
-                    )
-                }
-
-                // Primary Export .OBJ Button
                 Button(
                     onClick = { onExportObj(obj) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = BackgroundAbyss,
-                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = SurfaceWhite),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(54.dp)
                         .testTag("export_single_obj_button"),
                 ) {
-                    Icon(Icons.Filled.Download, null, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.btn_export_obj),
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     )
                 }
             }
@@ -288,7 +219,7 @@ fun SingleObject3DInspectorScreen(
 }
 
 @Composable
-private fun IsolatedFilamentStage(obj: ScannedObject3D) {
+private fun IsolatedLightFilamentStage(obj: ScannedObject3D) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
 
@@ -307,58 +238,21 @@ private fun IsolatedFilamentStage(obj: ScannedObject3D) {
 
     remember(obj) {
         nodes.clear()
-
-        // 0.5m x 0.5m floor grid spanning 4.0m (-2.0m to +2.0m)
         val gridHalf = 2.0f
         val step = 0.5f
-        val lineThick = 0.012f
-        val gridMat = materialLoader.createColorInstance(
-            color = CyanAccent.copy(alpha = 0.35f),
-            metallic = 0.2f,
-            roughness = 0.4f,
-        )
-        val axisMat = materialLoader.createColorInstance(
-            color = EmeraldAccent.copy(alpha = 0.65f),
-            metallic = 0.3f,
-            roughness = 0.3f,
-        )
+        val gridMat = materialLoader.createColorInstance(Color(0xFFCBD5E1), metallic = 0f, roughness = 0.8f)
+        val axisMat = materialLoader.createColorInstance(AccentBlue.copy(alpha = 0.55f), metallic = 0.1f, roughness = 0.5f)
 
         var k = -gridHalf
         while (k <= gridHalf + 0.001f) {
             val mat = if (kotlin.math.abs(k) < 0.01f) axisMat else gridMat
-            // Line along Z
-            nodes.add(
-                CubeNode(
-                    engine = engine,
-                    size = SvSize(lineThick, 0.004f, gridHalf * 2f),
-                    center = Position(k, -0.002f, 0f),
-                    materialInstance = mat,
-                )
-            )
-            // Line along X
-            nodes.add(
-                CubeNode(
-                    engine = engine,
-                    size = SvSize(gridHalf * 2f, 0.004f, lineThick),
-                    center = Position(0f, -0.002f, k),
-                    materialInstance = mat,
-                )
-            )
+            nodes.add(CubeNode(engine, SvSize(0.01f, 0.004f, gridHalf * 2f), Position(k, -0.002f, 0f), materialInstance = mat))
+            nodes.add(CubeNode(engine, SvSize(gridHalf * 2f, 0.004f, 0.01f), Position(0f, -0.002f, k), materialInstance = mat))
             k += step
         }
 
-        // Composite isolated object centered at origin (0, 0, 0)
         val centeredObj = obj.copy(x = 0f, y = 0f, z = 0f, rotationYDegrees = 0f)
-        nodes.add(
-            FurnitureMeshFactory.buildNode(
-                engine = engine,
-                materialLoader = materialLoader,
-                obj = centeredObj,
-                worldOffsetX = 0f,
-                worldOffsetZ = 0f,
-                isSelected = false,
-            )
-        )
+        nodes.add(FurnitureMeshFactory.buildNode(engine, materialLoader, centeredObj))
         true
     }
 
@@ -373,7 +267,7 @@ private fun IsolatedFilamentStage(obj: ScannedObject3D) {
 }
 
 @Composable
-private fun IsolatedIsometricStage(obj: ScannedObject3D) {
+private fun IsolatedLightIsometricStage(obj: ScannedObject3D) {
     var yaw by remember { mutableFloatStateOf(-0.65f) }
     var pitch by remember { mutableFloatStateOf(0.45f) }
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -390,14 +284,7 @@ private fun IsolatedIsometricStage(obj: ScannedObject3D) {
             },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF132036), BackgroundAbyss),
-                    center = center,
-                    radius = size.maxDimension * 0.65f,
-                )
-            )
-
+            drawRect(CanvasLight)
             val span = max(max(obj.widthMeters, obj.depthMeters), obj.heightMeters).coerceAtLeast(1f)
             val scale = (min(size.width, size.height) * 0.42f / span) * zoom
             val cosY = cos(yaw); val sinY = sin(yaw)
@@ -412,34 +299,31 @@ private fun IsolatedIsometricStage(obj: ScannedObject3D) {
                 )
             }
 
-            // 0.5m floor grid
             val half = 2.0f
             var g = -half
             while (g <= half + 0.001f) {
-                val col = if (kotlin.math.abs(g) < 0.01f) EmeraldAccent.copy(alpha = 0.6f) else CyanAccent.copy(alpha = 0.24f)
+                val col = if (kotlin.math.abs(g) < 0.01f) AccentBlue.copy(alpha = 0.45f) else Color(0xFFCBD5E1)
                 drawLine(col, proj(g, 0f, -half), proj(g, 0f, half), strokeWidth = 1.2f)
                 drawLine(col, proj(-half, 0f, g), proj(half, 0f, g), strokeWidth = 1.2f)
                 g += 0.5f
             }
 
-            // Composite furniture parts
             val parts = FurnitureMeshFactory.buildPartLayout(obj)
             parts.forEach { part ->
                 val hx = part.width / 2f; val hy = part.height / 2f; val hz = part.depth / 2f
                 fun c(dx: Float, dy: Float, dz: Float) = proj(part.centerX + dx, part.centerY + dy, part.centerZ + dz)
-                val fill = part.color.copy(alpha = 0.94f)
-                val stroke = BackgroundAbyss.copy(alpha = 0.55f)
-                drawFace(c(-hx, hy, -hz), c(hx, hy, -hz), c(hx, hy, hz), c(-hx, hy, hz), fill, stroke)
-                drawFace(c(-hx, -hy, hz), c(hx, -hy, hz), c(hx, hy, hz), c(-hx, hy, hz), fill.copy(alpha = 0.85f), stroke)
-                drawFace(c(hx, -hy, -hz), c(hx, -hy, hz), c(hx, hy, hz), c(hx, hy, -hz), fill.copy(alpha = 0.72f), stroke)
-                drawFace(c(-hx, -hy, -hz), c(-hx, -hy, hz), c(-hx, hy, hz), c(-hx, hy, -hz), fill.copy(alpha = 0.70f), stroke)
-                drawFace(c(-hx, -hy, -hz), c(hx, -hy, -hz), c(hx, hy, -hz), c(-hx, hy, -hz), fill.copy(alpha = 0.66f), stroke)
+                val stroke = Color(0xFF334155).copy(alpha = 0.40f)
+                drawLightFace(c(-hx, hy, -hz), c(hx, hy, -hz), c(hx, hy, hz), c(-hx, hy, hz), part.color, stroke)
+                drawLightFace(c(-hx, -hy, hz), c(hx, -hy, hz), c(hx, hy, hz), c(-hx, hy, hz), part.color.copy(alpha = 0.90f), stroke)
+                drawLightFace(c(hx, -hy, -hz), c(hx, -hy, hz), c(hx, hy, hz), c(hx, hy, -hz), part.color.copy(alpha = 0.80f), stroke)
+                drawLightFace(c(-hx, -hy, -hz), c(-hx, -hy, hz), c(-hx, hy, hz), c(-hx, hy, -hz), part.color.copy(alpha = 0.78f), stroke)
+                drawLightFace(c(-hx, -hy, -hz), c(hx, -hy, -hz), c(hx, hy, -hz), c(-hx, hy, -hz), part.color.copy(alpha = 0.74f), stroke)
             }
         }
     }
 }
 
-private fun DrawScope.drawFace(a: Offset, b: Offset, c: Offset, d: Offset, fill: Color, stroke: Color) {
+private fun DrawScope.drawLightFace(a: Offset, b: Offset, c: Offset, d: Offset, fill: Color, stroke: Color) {
     val path = Path().apply {
         moveTo(a.x, a.y); lineTo(b.x, b.y); lineTo(c.x, c.y); lineTo(d.x, d.y); close()
     }
@@ -448,33 +332,19 @@ private fun DrawScope.drawFace(a: Offset, b: Offset, c: Offset, d: Offset, fill:
 }
 
 @Composable
-private fun DimensionCard(
-    label: String,
-    value: String,
-    accent: Color,
-    modifier: Modifier = Modifier,
-) {
+private fun MinimalDimCard(label: String, value: String, modifier: Modifier = Modifier) {
     Surface(
-        color = SurfaceElevated,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, BorderHairline),
+        color = SurfaceSoft,
+        shape = RoundedCornerShape(14.dp),
         modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = label.uppercase(),
-                style = MonoMetricSmall.copy(fontSize = 9.sp),
-                color = TextSecondary,
-            )
+            Text(label, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp), color = InkSecondary)
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MonoMetricLarge.copy(fontSize = 18.sp),
-                color = accent,
-            )
+            Text(value, style = MonoMetricLarge.copy(fontSize = 18.sp), color = InkPrimary)
         }
     }
 }

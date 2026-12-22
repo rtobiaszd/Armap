@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -29,14 +29,9 @@ import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material.icons.filled.Desk
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Kitchen
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocalFlorist
-import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.TableRestaurant
 import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.ViewInAr
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Weekend
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Button
@@ -44,19 +39,15 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -69,21 +60,14 @@ import com.example.R
 import com.example.model.FullScanProject
 import com.example.model.ObjectCategory
 import com.example.model.ScannedObject3D
-import com.example.ui.theme.BackgroundAbyss
-import com.example.ui.theme.BorderHairline
-import com.example.ui.theme.CyanAccent
-import com.example.ui.theme.CyanSoft
-import com.example.ui.theme.EmeraldAccent
-import com.example.ui.theme.EmeraldSoft
-import com.example.ui.theme.MonoMetricMedium
+import com.example.ui.theme.AccentBlue
+import com.example.ui.theme.CanvasLight
+import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.InkPrimary
+import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.MonoMetricSmall
-import com.example.ui.theme.SignalGood
-import com.example.ui.theme.SignalMedium
-import com.example.ui.theme.SignalWeak
-import com.example.ui.theme.SurfaceElevated
-import com.example.ui.theme.SurfaceSlate
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.SurfaceSoft
+import com.example.ui.theme.SurfaceWhite
 import java.util.Locale
 
 @Composable
@@ -99,57 +83,55 @@ fun ProjectViewerScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(BackgroundAbyss)
+            .background(CanvasLight)
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Top Bar
+        // Clean Minimal Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = viewModel::navigateBack, modifier = Modifier.testTag("viewer_back_button")) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.btn_back), tint = TextPrimary)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.btn_back), tint = InkPrimary)
                 }
                 Column {
                     Text(
-                        text = stringResource(R.string.app_title_full),
+                        text = String.format(Locale.US, "%.1f m² · %d cômodos", project.totalAreaSqMeters, project.rooms.size),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = TextPrimary,
+                        color = InkPrimary,
                     )
                     Text(
-                        text = if (uiState.isDemoMode) "CASA DEMO · 100% OFFLINE" else "PROJETO 3D LOCAL",
-                        style = MonoMetricSmall.copy(fontSize = 9.sp),
-                        color = EmeraldAccent,
+                        text = "${project.objects.size} objetos 3D identificados",
+                        style = MonoMetricSmall.copy(fontSize = 10.sp),
+                        color = InkSecondary,
                     )
                 }
             }
 
-            Button(
+            OutlinedButton(
                 onClick = { viewModel.exportFullHouseObj(context) },
-                colors = ButtonDefaults.buttonColors(containerColor = CyanSoft, contentColor = CyanAccent),
-                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
                 modifier = Modifier
                     .height(48.dp)
                     .padding(end = 6.dp)
                     .testTag("export_house_obj_button"),
             ) {
-                Icon(Icons.Filled.Download, null, modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.Download, null, tint = InkPrimary, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("Casa .OBJ", style = MonoMetricSmall.copy(fontWeight = FontWeight.Bold))
+                Text(stringResource(R.string.btn_export_house_obj), style = MonoMetricSmall, color = InkPrimary)
             }
         }
 
-        // KPI Summary Strip
+        // Minimalist Segmented Pill Tabs: 2D | 3D | Objetos
         Surface(
-            color = SurfaceSlate,
+            color = SurfaceSoft,
             shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
@@ -157,97 +139,68 @@ fun ProjectViewerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.SpaceAround,
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                KpiItem(stringResource(R.string.label_total_area), String.format(Locale.US, "%.1fm²", project.totalAreaSqMeters), CyanAccent)
-                KpiItem(stringResource(R.string.label_rooms), project.rooms.size.toString(), TextPrimary)
-                KpiItem(stringResource(R.string.label_objects), project.objects.size.toString(), EmeraldAccent)
-                KpiItem(stringResource(R.string.label_wifi_pts), project.wifiPoints.size.toString(), SignalGood)
+                val tabs = listOf(
+                    stringResource(R.string.tab_2d) to "tab_floor_plan",
+                    stringResource(R.string.tab_3d) to "tab_house_3d",
+                    "${stringResource(R.string.tab_objects)} (${project.objects.size})" to "tab_objects_3d",
+                )
+                tabs.forEachIndexed { idx, (label, tag) ->
+                    val selected = uiState.viewerTab == idx
+                    Surface(
+                        color = if (selected) SurfaceWhite else SurfaceSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        shadowElevation = if (selected) 2.dp else 0.dp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { viewModel.setViewerTab(idx) }
+                            .testTag(tag),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = if (selected) InkPrimary else InkSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // 3-Tab Navigation Bar
-        TabRow(
-            selectedTabIndex = uiState.viewerTab,
-            containerColor = BackgroundAbyss,
-            contentColor = CyanAccent,
-            indicator = { positions ->
-                TabRowDefaults.SecondaryIndicator(
-                    modifier = Modifier.tabIndicatorOffset(positions[uiState.viewerTab]),
-                    color = CyanAccent,
-                    height = 2.5.dp,
-                )
-            },
-            divider = {
-                Box(Modifier.fillMaxWidth().height(1.dp).background(BorderHairline))
-            },
-        ) {
-            Tab(
-                selected = uiState.viewerTab == 0,
-                onClick = { viewModel.setViewerTab(0) },
-                modifier = Modifier.height(48.dp).testTag("tab_floor_plan"),
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Filled.Layers, null, modifier = Modifier.size(16.dp))
-                        Text(stringResource(R.string.tab_floor_plan), maxLines = 1, style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp))
-                    }
-                },
-            )
-            Tab(
-                selected = uiState.viewerTab == 1,
-                onClick = { viewModel.setViewerTab(1) },
-                modifier = Modifier.height(48.dp).testTag("tab_house_3d"),
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Filled.ViewInAr, null, modifier = Modifier.size(16.dp))
-                        Text(stringResource(R.string.tab_house_3d), maxLines = 1, style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp))
-                    }
-                },
-            )
-            Tab(
-                selected = uiState.viewerTab == 2,
-                onClick = { viewModel.setViewerTab(2) },
-                modifier = Modifier.height(48.dp).testTag("tab_objects_3d"),
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Filled.Widgets, null, modifier = Modifier.size(16.dp))
-                        Text(stringResource(R.string.tab_objects_3d), maxLines = 1, style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp))
-                    }
-                },
-            )
-        }
-
-        // Heatmap toggle strip on Tabs 0 & 1
+        // Subtle Wi-Fi toggle bar for 2D / 3D tabs
         if (uiState.viewerTab == 0 || uiState.viewerTab == 1) {
-            Surface(color = SurfaceSlate, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SignalLegendDot(SignalGood, ">-55")
-                        SignalLegendDot(SignalMedium, "-55/-70")
-                        SignalLegendDot(SignalWeak, "<-70")
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.label_wifi_heatmap), style = MaterialTheme.typography.labelMedium, color = TextPrimary)
-                        Switch(
-                            checked = uiState.showHeatmap,
-                            onCheckedChange = viewModel::toggleHeatmap,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = BackgroundAbyss,
-                                checkedTrackColor = CyanAccent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = SurfaceElevated,
-                            ),
-                            modifier = Modifier.testTag("wifi_heatmap_switch"),
-                        )
-                    }
-                }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_wifi_heatmap),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkSecondary,
+                )
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = uiState.showHeatmap,
+                    onCheckedChange = viewModel::toggleHeatmap,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = SurfaceWhite,
+                        checkedTrackColor = AccentBlue,
+                        uncheckedThumbColor = SurfaceWhite,
+                        uncheckedTrackColor = HairlineBorder,
+                    ),
+                    modifier = Modifier.testTag("wifi_heatmap_switch"),
+                )
             }
         }
 
@@ -268,12 +221,11 @@ fun ProjectViewerScreen(
                     onSelectObject = viewModel::selectObjectIn3D,
                     onHideObject = viewModel::toggleObjectVisibility,
                     onInspectIsolated = viewModel::openObjectInspector,
+                    onExportObject = { viewModel.exportObjectObj(context, it) },
                 )
 
-                2 -> ObjectsGalleryTab(
+                2 -> MinimalObjectsList(
                     objects = project.objects,
-                    hiddenObjectIds = uiState.hiddenObjectIds,
-                    onToggleVisibility = viewModel::toggleObjectVisibility,
                     onOpenInspector = viewModel::openObjectInspector,
                     onExportObj = { viewModel.exportObjectObj(context, it) },
                 )
@@ -283,19 +235,17 @@ fun ProjectViewerScreen(
 }
 
 @Composable
-private fun ObjectsGalleryTab(
+private fun MinimalObjectsList(
     objects: List<ScannedObject3D>,
-    hiddenObjectIds: Set<String>,
-    onToggleVisibility: (String) -> Unit,
     onOpenInspector: (String) -> Unit,
     onExportObj: (ScannedObject3D) -> Unit,
 ) {
     if (objects.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
-                text = "Nenhum objeto 3D mapeado ainda.",
+                text = "Nenhum objeto identificado.",
                 style = MaterialTheme.typography.bodyLarge,
-                color = TextSecondary,
+                color = InkSecondary,
             )
         }
         return
@@ -307,124 +257,89 @@ private fun ObjectsGalleryTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(objects, key = { it.id }) { obj ->
-            val isHidden = obj.id in hiddenObjectIds
             Surface(
-                color = SurfaceSlate,
+                color = SurfaceWhite,
                 shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, if (isHidden) BorderHairline else CyanAccent.copy(alpha = 0.28f)),
+                border = BorderStroke(1.dp, HairlineBorder),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onOpenInspector(obj.id) },
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isHidden) SurfaceElevated else EmeraldSoft),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = categoryIcon(obj.category),
-                                    contentDescription = obj.displayName,
-                                    tint = if (isHidden) TextSecondary else EmeraldAccent,
-                                    modifier = Modifier.size(24.dp),
-                                )
-                            }
-                            Column {
-                                Text(
-                                    text = obj.displayName,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (isHidden) TextSecondary else TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "%.2f × %.2f × %.2f m (L×P×A)",
-                                        obj.widthMeters,
-                                        obj.depthMeters,
-                                        obj.heightMeters,
-                                    ),
-                                    style = MonoMetricSmall,
-                                    color = CyanAccent,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = obj.roomName,
-                                        style = MonoMetricSmall.copy(fontSize = 10.sp),
-                                        color = EmeraldAccent,
-                                    )
-                                    Text(
-                                        text = "· ${(obj.confidence * 100).toInt()}% · ×${obj.detectionCount} frames",
-                                        style = MonoMetricSmall.copy(fontSize = 9.5.sp),
-                                        color = TextSecondary,
-                                    )
-                                }
-                            }
-                        }
-
-                        IconButton(
-                            onClick = { onToggleVisibility(obj.id) },
-                            modifier = Modifier.testTag("toggle_visibility_${obj.id}"),
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(SurfaceSoft),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = if (isHidden) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                contentDescription = if (isHidden) "Mostrar na maquete 3D" else "Ocultar na maquete 3D",
-                                tint = if (isHidden) TextSecondary else CyanAccent,
+                                imageVector = categoryIcon(obj.category),
+                                contentDescription = obj.displayName,
+                                tint = InkPrimary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = obj.displayName,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%s · %.1f × %.1f × %.1f m",
+                                    obj.roomName,
+                                    obj.widthMeters,
+                                    obj.depthMeters,
+                                    obj.heightMeters,
+                                ),
+                                style = MonoMetricSmall,
+                                color = InkSecondary,
                             )
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
                             onClick = { onOpenInspector(obj.id) },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = CyanAccent,
-                                contentColor = BackgroundAbyss,
+                                containerColor = SurfaceSoft,
+                                contentColor = InkPrimary,
                             ),
                             shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .weight(1f)
                                 .height(48.dp)
                                 .testTag("open_inspector_${obj.id}"),
                         ) {
-                            Icon(Icons.Filled.OpenInFull, null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.btn_open_obj),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp),
-                            )
+                            Text(stringResource(R.string.btn_inspect), style = MaterialTheme.typography.labelLarge)
                         }
 
                         Surface(
                             onClick = { onExportObj(obj) },
-                            color = SurfaceElevated,
+                            color = InkPrimary,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, BorderHairline),
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("quick_export_obj_${obj.id}"),
                         ) {
                             Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Filled.Download, "Exportar .OBJ", tint = EmeraldAccent, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Filled.Download, "Exportar .OBJ", tint = SurfaceWhite, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -445,20 +360,4 @@ fun categoryIcon(category: ObjectCategory): ImageVector = when (category) {
     ObjectCategory.WARDROBE -> Icons.Filled.Checkroom
     ObjectCategory.PLANT -> Icons.Filled.LocalFlorist
     ObjectCategory.UNKNOWN -> Icons.Filled.Widgets
-}
-
-@Composable
-private fun KpiItem(label: String, value: String, color: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, style = MonoMetricMedium, color = color)
-        Text(label, style = MonoMetricSmall.copy(fontSize = 9.5.sp), color = TextSecondary)
-    }
-}
-
-@Composable
-private fun SignalLegendDot(color: Color, label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
-        Text(label, style = MonoMetricSmall.copy(fontSize = 9.5.sp), color = TextSecondary)
-    }
 }

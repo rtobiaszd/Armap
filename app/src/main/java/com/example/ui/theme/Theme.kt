@@ -3,38 +3,38 @@ package com.example.ui.theme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
-private val TechnicalDarkColorScheme = darkColorScheme(
-    primary = CyanAccent,
-    onPrimary = BackgroundAbyss,
-    primaryContainer = CyanDark,
-    onPrimaryContainer = TextPrimary,
-    secondary = EmeraldAccent,
-    onSecondary = BackgroundAbyss,
-    secondaryContainer = SurfaceElevated,
-    onSecondaryContainer = TextPrimary,
-    tertiary = SignalMedium,
-    onTertiary = BackgroundAbyss,
-    background = BackgroundAbyss,
-    onBackground = TextPrimary,
-    surface = SurfaceSlate,
-    onSurface = TextPrimary,
-    surfaceVariant = SurfaceElevated,
-    onSurfaceVariant = TextSecondary,
-    outline = BorderHairline,
-    outlineVariant = GridLine,
+private val MinimalistLightColorScheme = lightColorScheme(
+    primary = InkPrimary,
+    onPrimary = SurfaceWhite,
+    primaryContainer = AccentBlueSoft,
+    onPrimaryContainer = AccentBlue,
+    secondary = AccentBlue,
+    onSecondary = SurfaceWhite,
+    secondaryContainer = SurfaceSoft,
+    onSecondaryContainer = InkPrimary,
+    tertiary = AccentEmerald,
+    onTertiary = SurfaceWhite,
+    background = CanvasLight,
+    onBackground = InkPrimary,
+    surface = SurfaceWhite,
+    onSurface = InkPrimary,
+    surfaceVariant = SurfaceSoft,
+    onSurfaceVariant = InkSecondary,
+    outline = HairlineBorder,
+    outlineVariant = BlueprintGrid,
     error = SignalWeak,
-    onError = BackgroundAbyss,
+    onError = SurfaceWhite,
 )
 
-private val TechnicalShapes = Shapes(
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+private val MinimalistShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 @Composable
@@ -42,9 +42,9 @@ fun RoomScanTheme(
     content: @Composable () -> Unit,
 ) {
     MaterialTheme(
-        colorScheme = TechnicalDarkColorScheme,
+        colorScheme = MinimalistLightColorScheme,
         typography = Typography,
-        shapes = TechnicalShapes,
+        shapes = MinimalistShapes,
         content = content,
     )
 }
