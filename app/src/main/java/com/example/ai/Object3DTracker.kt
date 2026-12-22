@@ -82,6 +82,7 @@ class Object3DTracker(
     private var objectDetector: ObjectDetector? = null
     private val sceneAnalyzer = LiveSceneAnalyzer()
     private val videoMapper = VideoSpatialMapper()
+    private val archMeshEngine = ArchitecturalMeshEngine()
     private val isProcessing = AtomicBoolean(false)
     private val lastInferenceMs = AtomicLong(0L)
     private val lastSurfaceSampleMs = AtomicLong(0L)
@@ -96,6 +97,9 @@ class Object3DTracker(
 
     private val _video3DUpdate = MutableStateFlow<VideoFrame3DUpdate?>(null)
     val video3DUpdate: StateFlow<VideoFrame3DUpdate?> = _video3DUpdate.asStateFlow()
+
+    private val _archMeshResult = MutableStateFlow<ArchMeshFrameResult?>(null)
+    val archMeshResult: StateFlow<ArchMeshFrameResult?> = _archMeshResult.asStateFlow()
 
     @Volatile
     private var lastFrameWidth: Int = 640
@@ -131,7 +135,53 @@ class Object3DTracker(
 
     fun resetVideoMapper() {
         videoMapper.reset()
+        archMeshEngine.reset()
         _video3DUpdate.value = null
+        _archMeshResult.value = null
+    }
+
+    /**
+     * Terrain-first progressive 3D architectural mesh refinement pass.
+     * Furniture object detection is disabled — focuses 100% on terrain, walls, low walls (muretas),
+     * doors, windows, stairs, roofs, and building facades.
+     */
+    fun processArchMeshFrame(
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        ambientIntensity: Float,
+        activeRoom: String,
+        texturesDir: File?,
+        minIntervalMs: Long = VIDEO_MAP_INTERVAL_MS,
+    ): ArchMeshFrameResult? {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastVideoMapMs.get() < minIntervalMs) return null
+        val snap = snapshotLastBitmap() ?: return null
+        lastVideoMapMs.set(now)
+        return try {
+            val result = archMeshEngine.processFrame(
+                bitmap = snap,
+                camX = camX,
+                camY = camY,
+                camZ = camZ,
+                yawDegrees = yawDegrees,
+                pitchDegrees = pitchDegrees,
+                zoomRatio = activeZoomRatio,
+                ambientIntensity = ambientIntensity,
+                activeRoom = activeRoom,
+                texturesDir = texturesDir,
+                nowMs = now,
+            )
+            _archMeshResult.value = result
+            _liveSuggestions.value = result.suggestions
+            result
+        } catch (_: Throwable) {
+            null
+        } finally {
+            snap.recycle()
+        }
     }
 
     /**
@@ -177,6 +227,10 @@ class Object3DTracker(
     }
 
     fun initialize() {
+        if (!OBJECT_DETECTION_ENABLED) {
+            _status.value = TrackerStatus.Ready("Malha 3D")
+            return
+        }
         if (objectDetector != null) return
 
         val exists = runCatching {
@@ -346,11 +400,12 @@ class Object3DTracker(
      */
     fun analyzeBitmap(bitmap: Bitmap, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
         val now = SystemClock.uptimeMillis()
-        val needInference = objectDetector != null &&
+        val needInference = OBJECT_DETECTION_ENABLED &&
+            objectDetector != null &&
             (now - lastInferenceMs.get() >= minIntervalMs) &&
             isProcessing.compareAndSet(false, true)
-        val needTextureSample = (now - lastSurfaceSampleMs.get() >= 220L)
-        val needSceneAnalysis = (now - lastSceneAnalyzeMs.get() >= LIVE_SCENE_INTERVAL_MS)
+        val needTextureSample = (now - lastSurfaceSampleMs.get() >= 180L)
+        val needSceneAnalysis = OBJECT_DETECTION_ENABLED && (now - lastSceneAnalyzeMs.get() >= LIVE_SCENE_INTERVAL_MS)
 
         if (!needInference && !needTextureSample && !needSceneAnalysis) return
 
@@ -1304,6 +1359,7 @@ class Object3DTracker(
     data class CardinalInfo(val side: String, val wallRotY: Float)
 
     companion object {
+        const val OBJECT_DETECTION_ENABLED = false
         const val MODEL_ASSET_NAME = "efficientdet_lite0.tflite"
         const val SCORE_THRESHOLD = 0.36f
         const val MAX_RESULTS = 10

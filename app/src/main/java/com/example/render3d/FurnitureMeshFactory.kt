@@ -107,6 +107,10 @@ object FurnitureMeshFactory {
             ObjectCategory.PLANT -> buildPlantParts(w, h, d, primary, secondary, r)
             ObjectCategory.DOOR -> buildDoorParts(w, h, d, primary, secondary, r)
             ObjectCategory.WINDOW -> buildWindowParts(w, h, d, primary, secondary, r)
+            ObjectCategory.LOW_WALL -> buildLowWallParts(w, h, d, primary, secondary, r)
+            ObjectCategory.STAIRS -> buildStairsParts(w, h, d, primary, secondary, r)
+            ObjectCategory.ROOF -> buildRoofParts(w, h, d, primary, secondary, r)
+            ObjectCategory.FACADE -> buildFacadeParts(w, h, d, primary, secondary, r)
             ObjectCategory.UNKNOWN -> listOf(
                 PartBox("body", 0f, h / 2f, 0f, w, h, d, primary, roughness = r, usePrimaryTexture = true),
             )
@@ -387,6 +391,85 @@ object FurnitureMeshFactory {
             PartBox("mullion_v", 0f, sillY + h / 2f, 0f, 0.035f, innerH, frameD * 0.6f, secondary, roughness = 0.45f),
             PartBox("glass_pane", 0f, sillY + h / 2f, 0f, innerW, innerH, 0.025f, glassTint, metallic = 0.15f, roughness = minOf(r, 0.16f)),
         )
+    }
+
+    private fun buildLowWallParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val wallH = h.coerceIn(0.65f, 1.35f)
+        val capH = 0.08f
+        return listOf(
+            PartBox("mureta_base", 0f, 0.07f, 0f, w, 0.14f, d + 0.03f, secondary, roughness = r),
+            PartBox("mureta_body", 0f, wallH / 2f, 0f, w, wallH - capH, d, primary, roughness = r, usePrimaryTexture = true),
+            PartBox("mureta_cap", 0f, wallH - capH / 2f, 0f, w + 0.06f, capH, d + 0.09f, lighten(secondary, 1.08f), roughness = 0.52f),
+        )
+    }
+
+    private fun buildStairsParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val steps = 6
+        val stepH = h / steps
+        val stepD = d / steps
+        val list = mutableListOf<PartBox>()
+        for (i in 0 until steps) {
+            val curH = stepH * (i + 1)
+            val cz = d / 2f - stepD * (i + 0.5f)
+            val col = if (i % 2 == 0) primary else secondary
+            list.add(
+                PartBox("step_$i", 0f, curH / 2f, cz, w, curH, stepD + 0.01f, col, roughness = r, usePrimaryTexture = i == 0),
+            )
+            // Crisp stair nosing trim
+            list.add(
+                PartBox("nosing_$i", 0f, curH - 0.02f, cz + stepD / 2f - 0.025f, w + 0.02f, 0.04f, 0.05f, darken(secondary, 0.78f), roughness = 0.62f),
+            )
+        }
+        // Subtle side stringers
+        list.add(PartBox("stringer_l", -w / 2f - 0.03f, h * 0.45f, 0f, 0.06f, h * 0.90f, d, darken(secondary, 0.85f), roughness = 0.68f))
+        list.add(PartBox("stringer_r", w / 2f + 0.03f, h * 0.45f, 0f, 0.06f, h * 0.90f, d, darken(secondary, 0.85f), roughness = 0.68f))
+        return list
+    }
+
+    private fun buildRoofParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val tiers = 5
+        val list = mutableListOf<PartBox>()
+        val baseY = 2.40f
+        val tierH = (h / tiers).coerceAtLeast(0.08f)
+        for (i in 0 until tiers) {
+            val frac = 1f - (i.toFloat() / tiers) * 0.78f
+            val col = if (i == tiers - 1) darken(secondary, 0.82f) else primary
+            list.add(
+                PartBox("roof_tier_$i", 0f, baseY + i * tierH + tierH / 2f, 0f, w, tierH + 0.02f, d * frac, col, roughness = r, usePrimaryTexture = i == 0),
+            )
+        }
+        // Ridge beam along center apex
+        list.add(PartBox("ridge", 0f, baseY + h + 0.05f, 0f, w + 0.08f, 0.10f, 0.16f, darken(secondary, 0.72f), roughness = 0.60f))
+        return list
+    }
+
+    private fun buildFacadeParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val list = mutableListOf<PartBox>()
+        list.add(PartBox("facade_body", 0f, h / 2f, 0f, w, h, d, primary, roughness = r, usePrimaryTexture = true))
+        list.add(PartBox("cornice", 0f, h - 0.10f, d * 0.08f, w + 0.12f, 0.20f, d + 0.16f, darken(secondary, 0.84f), roughness = 0.68f))
+        val cols = 3
+        val rows = (h / 2.2f).toInt().coerceIn(1, 3)
+        val winCol = Color(0xFF93C5FD)
+        for (ry in 0 until rows) {
+            for (cx in 0 until cols) {
+                val wx = -w * 0.30f + cx * (w * 0.30f)
+                val wy = (h / (rows + 0.6f)) * (ry + 0.85f)
+                list.add(PartBox("bwin_${ry}_$cx", wx, wy, d / 2f + 0.02f, w * 0.16f, 0.85f, 0.05f, winCol, metallic = 0.2f, roughness = 0.16f))
+            }
+        }
+        return list
     }
 
     private fun darken(c: Color, factor: Float): Color =

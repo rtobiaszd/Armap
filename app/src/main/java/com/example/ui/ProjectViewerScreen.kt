@@ -25,15 +25,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Apartment
 import androidx.compose.material.icons.filled.Bed
 import androidx.compose.material.icons.filled.Chair
 import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material.icons.filled.Countertops
 import androidx.compose.material.icons.filled.Desk
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Fence
 import androidx.compose.material.icons.filled.Kitchen
 import androidx.compose.material.icons.filled.LocalFlorist
+import androidx.compose.material.icons.filled.Roofing
 import androidx.compose.material.icons.filled.SensorDoor
+import androidx.compose.material.icons.filled.Stairs
 import androidx.compose.material.icons.filled.TableRestaurant
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Weekend
@@ -435,5 +439,9 @@ fun categoryIcon(category: ObjectCategory): ImageVector = when (category) {
     ObjectCategory.COUNTER -> Icons.Filled.Countertops
     ObjectCategory.DOOR -> Icons.Filled.SensorDoor
     ObjectCategory.WINDOW -> Icons.Filled.Window
+    ObjectCategory.LOW_WALL -> Icons.Filled.Fence
+    ObjectCategory.STAIRS -> Icons.Filled.Stairs
+    ObjectCategory.ROOF -> Icons.Filled.Roofing
+    ObjectCategory.FACADE -> Icons.Filled.Apartment
     ObjectCategory.UNKNOWN -> Icons.Filled.Widgets
 }

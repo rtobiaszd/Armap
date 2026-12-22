@@ -400,6 +400,36 @@ private fun DrawScope.drawRealFurniturePlan(
                 drawRect(DoorArc.copy(alpha = 0.25f), Offset(center.x - w / 2f, center.y - band / 2f), Size(w, band))
                 drawLine(DoorArc, Offset(center.x - w / 2f, center.y), Offset(center.x + w / 2f, center.y), strokeWidth = 2.dp.toPx())
             }
+            ObjectCategory.STAIRS -> {
+                drawRect(realFill.copy(alpha = 0.55f), tl, Size(w, d))
+                drawRect(InkPrimary, tl, Size(w, d), style = Stroke(1.3.dp.toPx()))
+                val steps = 6
+                for (i in 1 until steps) {
+                    val sy = tl.y + (d * i / steps)
+                    drawLine(InkPrimary.copy(alpha = 0.85f), Offset(tl.x, sy), Offset(tl.x + w, sy), strokeWidth = 1.2.dp.toPx())
+                }
+                // Direction arrow up the staircase
+                drawLine(AccentBlue, Offset(center.x, tl.y + d * 0.85f), Offset(center.x, tl.y + d * 0.15f), strokeWidth = 1.6.dp.toPx())
+            }
+            ObjectCategory.LOW_WALL -> {
+                val band = max(d, 7.dp.toPx())
+                drawRect(realFill.copy(alpha = 0.72f), Offset(center.x - w / 2f, center.y - band / 2f), Size(w, band))
+                drawRect(
+                    InkSecondary,
+                    Offset(center.x - w / 2f, center.y - band / 2f),
+                    Size(w, band),
+                    style = Stroke(1.2.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f))),
+                )
+            }
+            ObjectCategory.ROOF -> {
+                drawRect(realFill.copy(alpha = 0.40f), tl, Size(w, d))
+                drawRect(Color(0xFFB45309).copy(alpha = 0.78f), tl, Size(w, d), style = Stroke(1.4.dp.toPx()))
+                drawLine(Color(0xFFB45309), Offset(tl.x, center.y), Offset(tl.x + w, center.y), strokeWidth = 1.6.dp.toPx())
+            }
+            ObjectCategory.FACADE -> {
+                drawRect(realFill.copy(alpha = 0.50f), tl, Size(w, d))
+                drawRect(WallOuter, tl, Size(w, d), style = Stroke(2.2.dp.toPx()))
+            }
             else -> {
                 drawRect(realFill, tl, Size(w, d))
                 drawRect(realStroke, tl, Size(w, d), style = Stroke(1.2.dp.toPx()))
@@ -407,7 +437,7 @@ private fun DrawScope.drawRealFurniturePlan(
         }
     }
 
-    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT && obj.category != ObjectCategory.DOOR && obj.category != ObjectCategory.WINDOW) {
+    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT && obj.category != ObjectCategory.DOOR && obj.category != ObjectCategory.WINDOW && obj.category != ObjectCategory.STAIRS) {
         val m = textMeasurer.measure(obj.category.displayNamePt, style = labelStyle)
         drawText(m, topLeft = Offset(center.x - m.size.width / 2f, center.y - m.size.height / 2f))
     }

@@ -19,6 +19,17 @@ enum class SurfaceKind {
 }
 
 @Serializable
+enum class TerrainType(val labelPt: String) {
+    UNKNOWN("Analisando terreno..."),
+    INDOOR_ROOM("Ambiente Interno"),
+    CORRIDOR("Corredor"),
+    STAIRWELL("Área com Escada"),
+    OUTDOOR_TERRAIN("Externo / Terreno"),
+    BUILDING_FACADE("Fachada / Prédio"),
+    ROOF_TERRACE("Telhado / Terraço"),
+}
+
+@Serializable
 data class Point2D(
     val x: Float,
     val z: Float,
@@ -55,7 +66,11 @@ enum class ObjectCategory(
     COUNTER("Bancada / Superfície", 1.10f, 0.65f, 0.88f, 0.35f, 3.50f, 0.30f, 1.50f),
     DOOR("Porta", 0.85f, 0.12f, 2.10f, 0.60f, 1.40f, 1.75f, 2.40f),
     WINDOW("Janela", 1.20f, 0.14f, 1.10f, 0.55f, 2.80f, 0.55f, 1.85f),
-    UNKNOWN("Objeto Real", 0.65f, 0.65f, 0.75f, 0.20f, 3.00f, 0.20f, 2.50f);
+    LOW_WALL("Mureta", 1.80f, 0.22f, 1.05f, 0.60f, 5.00f, 0.55f, 1.45f),
+    STAIRS("Escada", 1.15f, 2.40f, 1.65f, 0.65f, 3.20f, 0.60f, 3.40f),
+    ROOF("Telhado", 3.40f, 2.60f, 0.85f, 1.20f, 9.00f, 0.35f, 2.40f),
+    FACADE("Prédio", 4.50f, 0.55f, 5.40f, 2.00f, 14.00f, 2.60f, 14.00f),
+    UNKNOWN("Estrutura", 0.65f, 0.65f, 0.75f, 0.20f, 3.00f, 0.20f, 2.50f);
 
     companion object {
         fun fromMediaPipeLabel(rawLabel: String): ObjectCategory = when (rawLabel.lowercase().trim()) {
@@ -112,6 +127,9 @@ data class CapturedPlaneSegment(
     val lightIntensity: Float = 1.0f,
     val roomName: String = "Ambiente 1",
     val wallSide: String? = null,
+    val observationCount: Int = 1,
+    val confidence: Float = 0.50f,
+    val structureTag: String? = null, // "PAREDE", "MURETA", "PISO", "TERRENO", "TELHADO", "FACHADA"
 )
 
 @Serializable
@@ -190,6 +208,8 @@ data class FullScanProject(
     val usedDepthApi: Boolean = false,
     val usedMediaPipe: Boolean = false,
     val usedWifi: Boolean = false,
+    val terrainType: TerrainType = TerrainType.UNKNOWN,
+    val refinementScore: Float = 0f,
 )
 
 object SpatialCatalog {

@@ -8,6 +8,7 @@ import com.example.model.Point2D
 import com.example.model.Point3D
 import com.example.model.RoomStructure
 import com.example.model.ScannedObject3D
+import com.example.model.TerrainType
 import com.example.model.WifiPoint
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -44,6 +45,8 @@ object LocalRoomBuilder {
         ambientColorHex: String?,
         usedDepthApi: Boolean,
         usedMediaPipe: Boolean,
+        terrainType: TerrainType = TerrainType.UNKNOWN,
+        refinementScore: Float = 0f,
     ): FullScanProject? {
         val hasAnyData = floorPlanes.isNotEmpty() ||
             wallPlanes.isNotEmpty() ||
@@ -254,13 +257,15 @@ object LocalRoomBuilder {
             doors = doors,
             objects = alignedObjects,
             wifiPoints = wifiPoints,
-            pointCloudSample = pointCloudSamples.take(450),
+            pointCloudSample = pointCloudSamples.takeLast(450),
             totalAreaSqMeters = totalArea,
             ambientIntensity = ambientIntensity,
             ambientColorHex = ambientColorHex,
             usedDepthApi = usedDepthApi,
             usedMediaPipe = usedMediaPipe,
             usedWifi = wifiPoints.isNotEmpty(),
+            terrainType = terrainType,
+            refinementScore = refinementScore,
         )
     }
 

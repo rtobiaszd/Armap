@@ -17,6 +17,7 @@ import com.example.model.CapturedPlaneSegment
 import com.example.model.FullScanProject
 import com.example.model.Point3D
 import com.example.model.ScannedObject3D
+import com.example.model.TerrainType
 import com.example.model.WifiPoint
 import com.example.sensor.WifiMonitor
 import com.example.sensor.WifiReading
@@ -61,6 +62,9 @@ data class ScanUiState(
     val ambientIntensity: Float = 1.0f,
     val ambientColorHex: String? = null,
     val floorY: Float = 0f,
+    val terrainType: TerrainType = TerrainType.UNKNOWN,
+    val refinementPercent: Int = 0,
+    val meshCellCount: Int = 0,
     val showHeatmap: Boolean = false,
     val project: FullScanProject? = null,
     val savedProjects: List<FullScanProject> = emptyList(),
@@ -124,6 +128,32 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(liveSuggestions = suggestions) }
     }
 
+    fun updateTerrainAndMeshStats(terrain: TerrainType, refinementPercent: Int, totalCells: Int) {
+        _uiState.update {
+            it.copy(
+                terrainType = terrain,
+                refinementPercent = refinementPercent,
+                meshCellCount = totalCells,
+            )
+        }
+    }
+
+    fun syncArchitecturalStructures(structures: List<ScannedObject3D>) {
+        if (structures.isEmpty()) return
+        _uiState.update { st ->
+            var objs = st.scannedObjects
+            structures.forEach { candidate ->
+                val idx = objs.indexOfFirst { it.id == candidate.id }
+                objs = if (idx >= 0) {
+                    objs.toMutableList().apply { set(idx, candidate) }
+                } else {
+                    Object3DTracker.mergeWithSpatialNms(objs, candidate, radiusMeters = 0.72f)
+                }
+            }
+            st.copy(scannedObjects = objs)
+        }
+    }
+
     fun capturedWallSides(): Set<String> =
         seenWallIds.values.mapNotNull { it.wallSide }.toSet()
 
@@ -153,6 +183,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 ambientIntensity = 1.0f,
                 ambientColorHex = null,
                 floorY = 0f,
+                terrainType = TerrainType.UNKNOWN,
+                refinementPercent = 0,
+                meshCellCount = 0,
                 project = null,
                 selectedObjectId = null,
                 inspectedObjectId = null,
@@ -297,6 +330,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             ambientColorHex = st.ambientColorHex,
             usedDepthApi = st.usedDepthApi,
             usedMediaPipe = st.trackerStatus is TrackerStatus.Ready,
+            terrainType = st.terrainType,
+            refinementScore = st.refinementPercent / 100f,
         )
 
         if (built == null) {
