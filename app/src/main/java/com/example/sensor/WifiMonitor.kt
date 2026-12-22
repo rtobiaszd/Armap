@@ -9,7 +9,7 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
-import com.example.model.RoomCatalog
+import com.example.model.SpatialCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,17 +22,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-data class WifiTelemetry(
-    val rssiDbm: Int = -65,
-    val signalPercent: Int = 50,
+data class WifiReading(
+    val rssiDbm: Int = -62,
+    val signalPercent: Int = 55,
     val band: String = "N/D",
-    val frequencyMhz: Int = 2437,
     val linkSpeedMbps: Int = 0,
     val ssid: String = "Sem Wi-Fi",
     val isConnected: Boolean = false,
 )
 
-class WifiTelemetryManager(context: Context) {
+class WifiMonitor(context: Context) {
 
     private val appContext = context.applicationContext
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -40,29 +39,30 @@ class WifiTelemetryManager(context: Context) {
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var pollingJob: Job? = null
+    private var pollJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile
-    private var latestCallbackWifiInfo: WifiInfo? = null
 
-    private val _telemetry = MutableStateFlow(WifiTelemetry())
-    val telemetry: StateFlow<WifiTelemetry> = _telemetry.asStateFlow()
+    @Volatile
+    private var latestWifiInfo: WifiInfo? = null
+
+    private val _reading = MutableStateFlow(WifiReading())
+    val reading: StateFlow<WifiReading> = _reading.asStateFlow()
 
     fun start() {
-        if (pollingJob?.isActive == true) return
-        registerNetworkCallback()
-        pollingJob = scope.launch {
+        if (pollJob?.isActive == true) return
+        registerCallback()
+        pollJob = scope.launch {
             while (isActive) {
-                _telemetry.value = readCurrentTelemetry()
-                delay(POLL_INTERVAL_MS)
+                _reading.value = readOnce()
+                delay(POLL_MS)
             }
         }
     }
 
     fun stop() {
-        pollingJob?.cancel()
-        pollingJob = null
-        unregisterNetworkCallback()
+        pollJob?.cancel()
+        pollJob = null
+        unregisterCallback()
     }
 
     fun release() {
@@ -75,30 +75,24 @@ class WifiTelemetryManager(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerNetworkCallback() {
+    private fun registerCallback() {
         val cm = connectivityManager ?: return
         if (networkCallback != null) return
 
         val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    networkCapabilities: NetworkCapabilities,
-                ) {
-                    val info = networkCapabilities.transportInfo as? WifiInfo
-                    if (info != null) {
-                        latestCallbackWifiInfo = info
-                    }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    (caps.transportInfo as? WifiInfo)?.let { latestWifiInfo = it }
                 }
 
                 override fun onLost(network: Network) {
-                    latestCallbackWifiInfo = null
+                    latestWifiInfo = null
                 }
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    latestCallbackWifiInfo = null
+                    latestWifiInfo = null
                 }
             }
         }
@@ -113,22 +107,20 @@ class WifiTelemetryManager(context: Context) {
         }
     }
 
-    private fun unregisterNetworkCallback() {
+    private fun unregisterCallback() {
         val cb = networkCallback ?: return
         networkCallback = null
-        runCatching {
-            connectivityManager?.unregisterNetworkCallback(cb)
-        }
+        runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
 
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission", "HardwareIds")
-    private fun readCurrentTelemetry(): WifiTelemetry {
-        val wifiInfo: WifiInfo? = runCatching {
+    private fun readOnce(): WifiReading {
+        val info: WifiInfo? = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                latestCallbackWifiInfo ?: run {
-                    val activeNet = connectivityManager?.activeNetwork
-                    val caps = activeNet?.let { connectivityManager.getNetworkCapabilities(it) }
+                latestWifiInfo ?: run {
+                    val active = connectivityManager?.activeNetwork
+                    val caps = active?.let { connectivityManager.getNetworkCapabilities(it) }
                     caps?.transportInfo as? WifiInfo ?: wifiManager?.connectionInfo
                 }
             } else {
@@ -136,48 +128,46 @@ class WifiTelemetryManager(context: Context) {
             }
         }.getOrNull()
 
-        if (wifiInfo == null || wifiInfo.rssi <= -127) {
-            return WifiTelemetry(
-                rssiDbm = -72,
-                signalPercent = RoomCatalog.rssiToPercent(-72),
+        if (info == null || info.rssi <= -127) {
+            return WifiReading(
+                rssiDbm = -68,
+                signalPercent = SpatialCatalog.rssiToPercent(-68),
                 band = "N/D",
-                frequencyMhz = 2437,
                 linkSpeedMbps = 0,
                 ssid = "Offline / Sem rede",
                 isConnected = false,
             )
         }
 
-        val rssi = wifiInfo.rssi.coerceIn(-105, -20)
-        val freq = wifiInfo.frequency.takeIf { it > 0 } ?: 2437
-        val speed = wifiInfo.linkSpeed.coerceAtLeast(0)
-        val rawSsid = wifiInfo.ssid?.removePrefix("\"")?.removeSuffix("\"") ?: ""
-        val cleanSsid = when {
-            rawSsid.isBlank() || rawSsid.equals("<unknown ssid>", ignoreCase = true) ->
-                "Wi-Fi Ativo"
-            else -> rawSsid
+        val rssi = info.rssi.coerceIn(-105, -20)
+        val freq = info.frequency.takeIf { it > 0 } ?: 2437
+        val speed = info.linkSpeed.coerceAtLeast(0)
+        val rawSsid = info.ssid?.removePrefix("\"")?.removeSuffix("\"") ?: ""
+        val ssid = if (rawSsid.isBlank() || rawSsid.equals("<unknown ssid>", ignoreCase = true)) {
+            "Wi-Fi Ativo"
+        } else {
+            rawSsid
         }
 
-        return WifiTelemetry(
+        return WifiReading(
             rssiDbm = rssi,
-            signalPercent = RoomCatalog.rssiToPercent(rssi),
-            band = frequencyToBand(freq),
-            frequencyMhz = freq,
+            signalPercent = SpatialCatalog.rssiToPercent(rssi),
+            band = toBandLabel(freq),
             linkSpeedMbps = speed,
-            ssid = cleanSsid,
+            ssid = ssid,
             isConnected = true,
         )
     }
 
     companion object {
-        const val POLL_INTERVAL_MS = 500L
+        const val POLL_MS = 500L
         const val SIGNIFICANT_DROP_DBM = 12
 
-        fun frequencyToBand(frequencyMhz: Int): String = when {
-            frequencyMhz in 2400..2500 -> "2.4 GHz"
-            frequencyMhz in 5150..5925 -> "5 GHz"
-            frequencyMhz in 5926..7125 -> "6 GHz"
-            else -> "${frequencyMhz} MHz"
+        fun toBandLabel(freqMhz: Int): String = when {
+            freqMhz in 2400..2500 -> "2.4 GHz"
+            freqMhz in 5150..5925 -> "5 GHz"
+            freqMhz in 5926..7125 -> "6 GHz"
+            else -> "${freqMhz} MHz"
         }
     }
 }

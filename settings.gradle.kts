@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RoomScan Offline 3D"
+rootProject.name = "RoomScan 3D Objects"
 
 include(":app")

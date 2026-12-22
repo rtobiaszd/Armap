@@ -144,7 +144,7 @@ jobs:
           VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0")"
           OUT_DIR="dist"
           mkdir -p "$OUT_DIR"
-          OUT_APK="$OUT_DIR/RoomScan-Offline-3D-debug-v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}.apk"
+          OUT_APK="$OUT_DIR/RoomScan-3D-Objects-debug-v${VERSION_NAME}-b${GITHUB_RUN_NUMBER}.apk"
           cp "$SRC_APK" "$OUT_APK"
 
           APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"
@@ -186,7 +186,7 @@ jobs:
             ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
           SRC_REL="app/build/outputs/apk/release/app-release.apk"
-          OUT_REL="dist/RoomScan-Offline-3D-release-v${{ steps.debug_apk.outputs.version_name }}-b${GITHUB_RUN_NUMBER}.apk"
+          OUT_REL="dist/RoomScan-3D-Objects-release-v${{ steps.debug_apk.outputs.version_name }}-b${GITHUB_RUN_NUMBER}.apk"
           cp "$SRC_REL" "$OUT_REL"
 
           APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)"

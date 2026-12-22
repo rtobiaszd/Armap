@@ -10,6 +10,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -20,26 +21,25 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ui.AppScreen
-import com.example.ui.MainViewModel
-import com.example.ui.ScannerScreen
-import com.example.ui.ViewerScreen
+import com.example.ui.LiveArScanScreen
+import com.example.ui.ProjectViewerScreen
+import com.example.ui.ScanViewModel
+import com.example.ui.ScreenRoute
+import com.example.ui.SingleObject3DInspectorScreen
 import com.example.ui.theme.BackgroundAbyss
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.RoomScanTheme
 import com.example.ui.theme.SurfaceElevated
 import com.example.ui.theme.TextPrimary
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels()
+    private val viewModel: ScanViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,17 +52,16 @@ class MainActivity : ComponentActivity() {
             RoomScanTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
-                val scope = rememberCoroutineScope()
 
-                LaunchedEffect(uiState.snackMessage) {
-                    val message = uiState.snackMessage ?: return@LaunchedEffect
-                    snackbarHostState.showSnackbar(message)
-                    viewModel.clearSnackMessage()
+                LaunchedEffect(uiState.toastMessage) {
+                    val msg = uiState.toastMessage ?: return@LaunchedEffect
+                    snackbarHostState.showSnackbar(msg)
+                    viewModel.clearToast()
                 }
 
                 Scaffold(
                     containerColor = BackgroundAbyss,
-                    contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = {
                         SnackbarHost(
                             hostState = snackbarHostState,
@@ -85,40 +84,42 @@ class MainActivity : ComponentActivity() {
                             .background(BackgroundAbyss),
                     ) {
                         Crossfade(
-                            targetState = uiState.currentScreen,
+                            targetState = uiState.currentRoute,
                             animationSpec = tween(durationMillis = 220),
-                            label = "screen_transition",
-                        ) { screen ->
-                            when (screen) {
-                                AppScreen.Scanner -> {
-                                    ScannerScreen(
-                                        uiState = uiState,
-                                        viewModel = viewModel,
-                                    )
+                            label = "route_transition",
+                        ) { route ->
+                            when (route) {
+                                ScreenRoute.LiveArScan -> {
+                                    LiveArScanScreen(uiState = uiState, viewModel = viewModel)
                                 }
 
-                                AppScreen.Viewer -> {
-                                    val rec = uiState.reconstruction
-                                    if (rec != null) {
-                                        ViewerScreen(
+                                ScreenRoute.ProjectViewer -> {
+                                    val project = uiState.project
+                                    if (project != null) {
+                                        ProjectViewerScreen(
                                             uiState = uiState,
-                                            reconstruction = rec,
-                                            onBack = viewModel::navigateBackToScanner,
-                                            onToggleHeatmap = viewModel::toggleHeatmap,
-                                            onExportJson = { success, info ->
-                                                scope.launch {
-                                                    snackbarHostState.showSnackbar(
-                                                        if (success) "JSON exportado: $info" else "Erro: $info"
-                                                    )
-                                                }
-                                            },
+                                            project = project,
                                             viewModel = viewModel,
                                         )
                                     } else {
-                                        ScannerScreen(
-                                            uiState = uiState,
-                                            viewModel = viewModel,
+                                        LiveArScanScreen(uiState = uiState, viewModel = viewModel)
+                                    }
+                                }
+
+                                ScreenRoute.SingleObjectInspector -> {
+                                    val obj = uiState.project?.objects?.firstOrNull {
+                                        it.id == uiState.inspectedObjectId
+                                    } ?: uiState.scannedObjects.firstOrNull {
+                                        it.id == uiState.inspectedObjectId
+                                    }
+                                    if (obj != null) {
+                                        SingleObject3DInspectorScreen(
+                                            obj = obj,
+                                            onBack = viewModel::navigateBack,
+                                            onExportObj = { viewModel.exportObjectObj(this@MainActivity, it) },
                                         )
+                                    } else {
+                                        LiveArScanScreen(uiState = uiState, viewModel = viewModel)
                                     }
                                 }
                             }
@@ -131,11 +132,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.startTelemetry()
+        viewModel.startWifiMonitoring()
     }
 
     override fun onPause() {
-        viewModel.stopTelemetry()
+        viewModel.stopWifiMonitoring()
         super.onPause()
     }
 }
