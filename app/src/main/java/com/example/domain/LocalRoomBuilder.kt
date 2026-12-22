@@ -55,26 +55,22 @@ object LocalRoomBuilder {
 
         val assignedObjects = AutoRoomClassifier.autoAssignRooms(objects)
 
-        // Deduplicate orthogonal cardinal walls per room (preferring textured segments)
+        // Deduplicate walls spatially (preserving distinct parallel walls in L-corridors & rooms!)
         val mergedWalls = mutableListOf<CapturedPlaneSegment>()
-        val cardinalSeen = mutableMapOf<String, Int>()
+        val wallSeen = mutableMapOf<String, Int>()
         wallPlanes.forEach { w ->
-            val key = if (!w.wallSide.isNullOrBlank()) "${w.roomName}_${w.wallSide}" else null
-            if (key == null) {
+            val key = if (!w.wallSide.isNullOrBlank()) "${w.roomName}_${w.wallSide}" else w.id
+            val existingIdx = wallSeen[key]
+            if (existingIdx == null) {
+                wallSeen[key] = mergedWalls.size
                 mergedWalls.add(w)
             } else {
-                val existingIdx = cardinalSeen[key]
-                if (existingIdx == null) {
-                    cardinalSeen[key] = mergedWalls.size
-                    mergedWalls.add(w)
-                } else {
-                    val prev = mergedWalls[existingIdx]
-                    if (w.texturePath != null || prev.texturePath == null) {
-                        mergedWalls[existingIdx] = w.copy(
-                            dominantColorHex = w.dominantColorHex ?: prev.dominantColorHex,
-                            texturePath = w.texturePath ?: prev.texturePath,
-                        )
-                    }
+                val prev = mergedWalls[existingIdx]
+                if (w.texturePath != null || prev.texturePath == null) {
+                    mergedWalls[existingIdx] = w.copy(
+                        dominantColorHex = w.dominantColorHex ?: prev.dominantColorHex,
+                        texturePath = w.texturePath ?: prev.texturePath,
+                    )
                 }
             }
         }
@@ -154,10 +150,23 @@ object LocalRoomBuilder {
             val bestFloor = rFloors.firstOrNull { it.texturePath != null } ?: rFloors.firstOrNull()
             val bestWall = rWalls.firstOrNull { it.texturePath != null } ?: rWalls.firstOrNull()
 
-            // Convex hull from real floor plane vertices + wall points for truthful 2D outline
-            val hullPoints = mutableListOf<Point2D>()
-            rFloors.forEach { hullPoints.addAll(it.polygonXZ) }
-            val polygon = if (hullPoints.size >= 3) computeConvexHullXZ(hullPoints) else emptyList()
+            // Preserve TRUE non-convex L/T/U shapes! Only use a convex hull for a single ARCore plane;
+            // multi-tile video maps keep their exact floor tile union so corridor bends are never filled in.
+            val useMultiTileFloor = rFloors.size >= 3 && rFloors.all { it.id.startsWith("vfl_") || it.id.startsWith("fl_") }
+            val polygon = if (!useMultiTileFloor && rFloors.isNotEmpty()) {
+                val hullPoints = mutableListOf<Point2D>()
+                rFloors.forEach { hullPoints.addAll(it.polygonXZ) }
+                if (hullPoints.size >= 3) computeConvexHullXZ(hullPoints) else emptyList()
+            } else emptyList()
+
+            val computedArea = if (useMultiTileFloor) {
+                rFloors.sumOf { (it.widthMeters * it.heightMeters).toDouble() }.toFloat()
+                    .coerceAtLeast(1.0f)
+            } else if (polygon.size >= 3) {
+                polygonArea(polygon).coerceAtLeast(width * length * 0.45f)
+            } else {
+                width * length
+            }
 
             RoomStructure(
                 name = roomName,
@@ -165,10 +174,7 @@ object LocalRoomBuilder {
                 originZ = originZ,
                 widthMeters = width,
                 lengthMeters = length,
-                areaSqMeters = round2(
-                    if (polygon.size >= 3) polygonArea(polygon).coerceAtLeast(width * length * 0.45f)
-                    else width * length
-                ),
+                areaSqMeters = round2(computedArea),
                 avgRssiDbm = avgRssi,
                 ceilingHeightMeters = round2(estimatedCeiling),
                 floorY = round2(realFloorY),

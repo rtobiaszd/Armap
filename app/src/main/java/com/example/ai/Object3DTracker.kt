@@ -81,16 +81,21 @@ class Object3DTracker(
 ) {
     private var objectDetector: ObjectDetector? = null
     private val sceneAnalyzer = LiveSceneAnalyzer()
+    private val videoMapper = VideoSpatialMapper()
     private val isProcessing = AtomicBoolean(false)
     private val lastInferenceMs = AtomicLong(0L)
     private val lastSurfaceSampleMs = AtomicLong(0L)
     private val lastSceneAnalyzeMs = AtomicLong(0L)
+    private val lastVideoMapMs = AtomicLong(0L)
 
     private val _status = MutableStateFlow<TrackerStatus>(TrackerStatus.Idle)
     val status: StateFlow<TrackerStatus> = _status.asStateFlow()
 
     private val _liveSuggestions = MutableStateFlow<List<LiveSceneSuggestion>>(emptyList())
     val liveSuggestions: StateFlow<List<LiveSceneSuggestion>> = _liveSuggestions.asStateFlow()
+
+    private val _video3DUpdate = MutableStateFlow<VideoFrame3DUpdate?>(null)
+    val video3DUpdate: StateFlow<VideoFrame3DUpdate?> = _video3DUpdate.asStateFlow()
 
     @Volatile
     private var lastFrameWidth: Int = 640
@@ -123,6 +128,53 @@ class Object3DTracker(
     }
 
     fun latestSuggestions(): List<LiveSceneSuggestion> = _liveSuggestions.value
+
+    fun resetVideoMapper() {
+        videoMapper.reset()
+        _video3DUpdate.value = null
+    }
+
+    /**
+     * Runs real-time Video-to-3D raycasting + optical-flow motion estimation against the latest
+     * upright camera bitmap using the live IMU pose (works on EVERY phone with or without ARCore).
+     */
+    fun processVideoFrame3D(
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        ambientIntensity: Float,
+        activeRoom: String,
+        texturesDir: File?,
+        minIntervalMs: Long = VIDEO_MAP_INTERVAL_MS,
+    ): VideoFrame3DUpdate? {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastVideoMapMs.get() < minIntervalMs) return null
+        val snap = snapshotLastBitmap() ?: return null
+        lastVideoMapMs.set(now)
+        return try {
+            val update = videoMapper.processFrame(
+                bitmap = snap,
+                camX = camX,
+                camY = camY,
+                camZ = camZ,
+                yawDegrees = yawDegrees,
+                pitchDegrees = pitchDegrees,
+                zoomRatio = activeZoomRatio,
+                ambientIntensity = ambientIntensity,
+                activeRoom = activeRoom,
+                texturesDir = texturesDir,
+                nowMs = now,
+            )
+            _video3DUpdate.value = update
+            update
+        } catch (_: Throwable) {
+            null
+        } finally {
+            snap.recycle()
+        }
+    }
 
     fun initialize() {
         if (objectDetector != null) return
@@ -1258,6 +1310,7 @@ class Object3DTracker(
         const val INFERENCE_INTERVAL_MS = 260L
         const val SURFACE_SAMPLE_INTERVAL_MS = 420L
         const val LIVE_SCENE_INTERVAL_MS = 180L
+        const val VIDEO_MAP_INTERVAL_MS = 220L
         const val MEDIAPIPE_STALE_MS = 1100L
         const val SPATIAL_NMS_RADIUS_METERS = 0.68f
 

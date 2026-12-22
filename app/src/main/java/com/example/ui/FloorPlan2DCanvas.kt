@@ -129,23 +129,47 @@ fun FloorPlan2DCanvas(
                 size.height / 2f + (wz - centerZ) * pxPerMeter + panOffset.y,
             )
 
-            // 1. Real room polygons (or bounds) tinted with the real captured floor RGB
+            // 1. Real captured floor tiles (preserves true L/T/U corridors!) or room bounds fallback
+            val hasMultiTiles = project.floorPlanes.size >= 2
+            if (hasMultiTiles) {
+                project.floorPlanes.forEach { fl ->
+                    val col = SpatialCatalog.parseColorHex(fl.dominantColorHex, Color(0xFFEFF3F8)).copy(alpha = 0.85f)
+                    if (fl.polygonXZ.size >= 3) {
+                        val path = Path().apply {
+                            val first = toScreen(fl.polygonXZ[0].x, fl.polygonXZ[0].z)
+                            moveTo(first.x, first.y)
+                            fl.polygonXZ.drop(1).forEach { p ->
+                                val o = toScreen(p.x, p.z)
+                                lineTo(o.x, o.y)
+                            }
+                            close()
+                        }
+                        drawPath(path, col)
+                    } else {
+                        val tl = toScreen(fl.centerX - fl.widthMeters / 2f, fl.centerZ - fl.heightMeters / 2f)
+                        drawRect(col, tl, Size(fl.widthMeters * pxPerMeter + 1f, fl.heightMeters * pxPerMeter + 1f))
+                    }
+                }
+            }
+
             project.rooms.forEach { room ->
                 val tl = toScreen(room.originX, room.originZ)
                 val sz = Size(room.widthMeters * pxPerMeter, room.lengthMeters * pxPerMeter)
-                if (room.polygonXZ.size >= 3) {
-                    val path = Path().apply {
-                        val first = toScreen(room.polygonXZ[0].x, room.polygonXZ[0].z)
-                        moveTo(first.x, first.y)
-                        room.polygonXZ.drop(1).forEach { p ->
-                            val o = toScreen(p.x, p.z)
-                            lineTo(o.x, o.y)
+                if (!hasMultiTiles) {
+                    if (room.polygonXZ.size >= 3) {
+                        val path = Path().apply {
+                            val first = toScreen(room.polygonXZ[0].x, room.polygonXZ[0].z)
+                            moveTo(first.x, first.y)
+                            room.polygonXZ.drop(1).forEach { p ->
+                                val o = toScreen(p.x, p.z)
+                                lineTo(o.x, o.y)
+                            }
+                            close()
                         }
-                        close()
+                        drawPath(path, SpatialCatalog.roomTint(room))
+                    } else {
+                        drawRect(color = SpatialCatalog.roomTint(room), topLeft = tl, size = sz)
                     }
-                    drawPath(path, SpatialCatalog.roomTint(room))
-                } else {
-                    drawRect(color = SpatialCatalog.roomTint(room), topLeft = tl, size = sz)
                 }
 
                 val rssi = room.avgRssiDbm

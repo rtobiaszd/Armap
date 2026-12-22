@@ -129,6 +129,21 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
         emitPose()
     }
 
+    /**
+     * Advances the world trajectory along the current IMU compass heading using real
+     * radial optical-flow displacement estimated from consecutive camera video frames.
+     */
+    fun applyVisualMotionDelta(forwardMeters: Float) {
+        if (!isStarted || forwardMeters <= 0.04f || forwardMeters > 0.65f) return
+        val now = SystemClock.uptimeMillis()
+        // Avoid double-counting if an accelerometer step fired within the last 260ms
+        if (now - lastStepMs < 260L) return
+        lastStepMs = now
+        posX += sin(currentYawRad) * forwardMeters
+        posZ -= cos(currentYawRad) * forwardMeters
+        emitPose()
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_ROTATION_VECTOR,
@@ -245,9 +260,9 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
     }
 
     companion object {
-        const val STEP_ACCEL_THRESHOLD = 1.65f
-        const val STEP_COOLDOWN_MS = 420L
-        const val DEFAULT_STEP_METERS = 0.62f
+        const val STEP_ACCEL_THRESHOLD = 1.08f
+        const val STEP_COOLDOWN_MS = 380L
+        const val DEFAULT_STEP_METERS = 0.56f
 
         private fun round2(v: Float): Float = (v * 100f).roundToInt() / 100f
         private fun round1(v: Float): Float = (v * 10f).roundToInt() / 10f

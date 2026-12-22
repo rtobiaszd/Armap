@@ -348,36 +348,54 @@ private fun FilamentTexturedHouseScene(
 
         val floorT = 0.06f
 
-        // 1. Real room floors with captured floor JPEG texture / dominant RGB
-        project.rooms.forEach { room ->
-            val rx = (room.originX + room.widthMeters / 2f) - cx
-            val rz = (room.originZ + room.lengthMeters / 2f) - cz
-            val rssi = room.avgRssiDbm
-            val floorMat = if (showHeatmap && rssi != null) {
-                materialLoader.createColorInstance(
-                    color = SpatialCatalog.signalColor(rssi).copy(alpha = 0.70f),
-                    metallic = 0f,
-                    roughness = 0.85f,
-                )
-            } else {
-                FurnitureMeshFactory.createRealTextureMaterial(
-                    engine = engine,
-                    materialLoader = materialLoader,
-                    texturePath = room.floorTexturePath,
-                    fallbackColor = SpatialCatalog.parseColorHex(room.floorColorHex, Color(0xFFE5E9EE)),
+        // 1. Real floor tiles (preserves true L/T/U corridors!) or room floors fallback
+        if (project.floorPlanes.size >= 2) {
+            project.floorPlanes.forEach { fl ->
+                val floorMat = materialLoader.createColorInstance(
+                    color = SpatialCatalog.parseColorHex(fl.dominantColorHex, Color(0xFFE5E9EE)),
                     metallic = 0.02f,
-                    roughness = 0.78f,
-                    createdTextures = createdTextures,
+                    roughness = fl.roughness,
+                )
+                nodes.add(
+                    CubeNode(
+                        engine = engine,
+                        size = SvSize(fl.widthMeters + 0.02f, floorT, fl.heightMeters + 0.02f),
+                        center = Position(fl.centerX - cx, -floorT / 2f, fl.centerZ - cz),
+                        materialInstance = floorMat,
+                    ),
                 )
             }
-            nodes.add(
-                CubeNode(
-                    engine = engine,
-                    size = SvSize(room.widthMeters, floorT, room.lengthMeters),
-                    center = Position(rx, -floorT / 2f, rz),
-                    materialInstance = floorMat,
-                ),
-            )
+        } else {
+            project.rooms.forEach { room ->
+                val rx = (room.originX + room.widthMeters / 2f) - cx
+                val rz = (room.originZ + room.lengthMeters / 2f) - cz
+                val rssi = room.avgRssiDbm
+                val floorMat = if (showHeatmap && rssi != null) {
+                    materialLoader.createColorInstance(
+                        color = SpatialCatalog.signalColor(rssi).copy(alpha = 0.70f),
+                        metallic = 0f,
+                        roughness = 0.85f,
+                    )
+                } else {
+                    FurnitureMeshFactory.createRealTextureMaterial(
+                        engine = engine,
+                        materialLoader = materialLoader,
+                        texturePath = room.floorTexturePath,
+                        fallbackColor = SpatialCatalog.parseColorHex(room.floorColorHex, Color(0xFFE5E9EE)),
+                        metallic = 0.02f,
+                        roughness = 0.78f,
+                        createdTextures = createdTextures,
+                    )
+                }
+                nodes.add(
+                    CubeNode(
+                        engine = engine,
+                        size = SvSize(room.widthMeters, floorT, room.lengthMeters),
+                        center = Position(rx, -floorT / 2f, rz),
+                        materialInstance = floorMat,
+                    ),
+                )
+            }
         }
 
         // 2. Real captured vertical ARCore walls with their actual camera JPEG textures
@@ -549,24 +567,70 @@ private fun LightIsometricHouseView(
                 )
             }
 
-            project.rooms.forEach { room ->
-                val x0 = room.originX; val x1 = room.originX + room.widthMeters
-                val z0 = room.originZ; val z1 = room.originZ + room.lengthMeters
-                val rssi = room.avgRssiDbm
-                val fc = if (showHeatmap && rssi != null) {
-                    SpatialCatalog.signalColor(rssi).copy(alpha = 0.28f)
-                } else {
-                    SpatialCatalog.parseColorHex(room.floorColorHex, SurfaceWhite)
+            // Render real captured floor tiles (preserves true L-shapes!)
+            if (project.floorPlanes.size >= 2) {
+                project.floorPlanes.forEach { fl ->
+                    val hw = fl.widthMeters / 2f; val hd = fl.heightMeters / 2f
+                    val fc = SpatialCatalog.parseColorHex(fl.dominantColorHex, SurfaceWhite)
+                    drawLightQuad(
+                        proj(fl.centerX - hw, 0f, fl.centerZ - hd),
+                        proj(fl.centerX + hw, 0f, fl.centerZ - hd),
+                        proj(fl.centerX + hw, 0f, fl.centerZ + hd),
+                        proj(fl.centerX - hw, 0f, fl.centerZ + hd),
+                        fc,
+                        Color(0xFFCBD5E1).copy(alpha = 0.55f),
+                    )
                 }
-                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x0, 0f, z1), fc, Color(0xFF94A3B8))
+            } else {
+                project.rooms.forEach { room ->
+                    val x0 = room.originX; val x1 = room.originX + room.widthMeters
+                    val z0 = room.originZ; val z1 = room.originZ + room.lengthMeters
+                    val rssi = room.avgRssiDbm
+                    val fc = if (showHeatmap && rssi != null) {
+                        SpatialCatalog.signalColor(rssi).copy(alpha = 0.28f)
+                    } else {
+                        SpatialCatalog.parseColorHex(room.floorColorHex, SurfaceWhite)
+                    }
+                    drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x0, 0f, z1), fc, Color(0xFF94A3B8))
+                }
+            }
 
-                val wallCol = SpatialCatalog.parseColorHex(room.wallColorHex, Color(0xFFE2E8F0)).copy(alpha = 0.36f)
-                val ws = Color(0xFF94A3B8).copy(alpha = 0.58f)
-                val wallH = room.ceilingHeightMeters.coerceAtMost(2.2f)
-                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wallCol, ws)
-                drawLightQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wallCol, ws)
-                drawLightQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wallCol, ws)
-                drawLightQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wallCol, ws)
+            // Render real captured vertical wall segments (or room bounds fallback)
+            val ws = Color(0xFF64748B).copy(alpha = 0.72f)
+            if (project.walls.isNotEmpty()) {
+                project.walls.forEach { wall ->
+                    val rad = Math.toRadians(wall.rotationYDegrees.toDouble())
+                    val dx = cos(rad).toFloat() * wall.widthMeters / 2f
+                    val dz = sin(rad).toFloat() * wall.widthMeters / 2f
+                    val wh = wall.heightMeters.coerceAtMost(2.35f)
+                    val wallCol = SpatialCatalog.parseColorHex(wall.dominantColorHex, Color(0xFFE2E8F0)).copy(alpha = 0.44f)
+                    drawLightQuad(
+                        proj(wall.centerX - dx, 0f, wall.centerZ - dz),
+                        proj(wall.centerX + dx, 0f, wall.centerZ + dz),
+                        proj(wall.centerX + dx, wh, wall.centerZ + dz),
+                        proj(wall.centerX - dx, wh, wall.centerZ - dz),
+                        wallCol,
+                        ws,
+                    )
+                }
+            } else {
+                project.rooms.forEach { room ->
+                    val x0 = room.originX; val x1 = room.originX + room.widthMeters
+                    val z0 = room.originZ; val z1 = room.originZ + room.lengthMeters
+                    val wallCol = SpatialCatalog.parseColorHex(room.wallColorHex, Color(0xFFE2E8F0)).copy(alpha = 0.36f)
+                    val wallH = room.ceilingHeightMeters.coerceAtMost(2.2f)
+                    drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wallCol, ws)
+                    drawLightQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wallCol, ws)
+                    drawLightQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wallCol, ws)
+                    drawLightQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wallCol, ws)
+                }
+            }
+
+            // Render real captured RGB 3D points from video
+            project.pointCloudSample.take(180).forEach { pt ->
+                val p = proj(pt.x, pt.y.coerceIn(0f, 2.6f), pt.z)
+                val col = SpatialCatalog.parseColorHex(pt.colorHex, Color(0xFF64748B))
+                drawCircle(col.copy(alpha = 0.78f), 2.2.dp.toPx(), p)
             }
 
             project.objects.filter { it.id !in hiddenObjectIds }.forEach { obj ->

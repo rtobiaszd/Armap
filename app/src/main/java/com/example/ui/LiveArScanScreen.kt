@@ -73,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +104,7 @@ import com.example.ai.AmbientLightData
 import com.example.ai.LiveSceneSuggestion
 import com.example.ai.Object3DTracker
 import com.example.ai.RealFrameSnapshot
+import com.example.ai.VideoRayHit
 import com.example.ai.TrackerStatus
 import com.example.model.CapturedPlaneSegment
 import com.example.model.ObjectCategory
@@ -173,12 +175,13 @@ fun LiveArScanScreen(
     }
     val trackerStatus by tracker.status.collectAsState()
     val liveSuggestions by tracker.liveSuggestions.collectAsState()
+    val video3DUpdate by tracker.video3DUpdate.collectAsState()
 
     val sensorEngine = remember(context) { UniversalSensorEngine(context) }
     val universalPose by sensorEngine.pose.collectAsState()
 
     var showManualLabelSheet by remember { mutableStateOf(false) }
-    var miniMapShow3D by remember { mutableStateOf(false) }
+    var miniMapShow3D by remember { mutableStateOf(true) }
     var activeArYawDeg by remember { mutableFloatStateOf(0f) }
     var requestedZoom by remember { mutableFloatStateOf(0.5f) }
     var actualZoomLabel by remember { mutableStateOf("1x") }
@@ -214,6 +217,7 @@ fun LiveArScanScreen(
 
     LaunchedEffect(Unit) {
         tracker.initialize()
+        tracker.resetVideoMapper()
         checkArCoreAvailability()
         sensorEngine.resetOrigin()
         if (!hasCameraPerm || !hasLocationPerm) {
@@ -250,7 +254,16 @@ fun LiveArScanScreen(
     val currentYaw = if (isUsingArCore) activeArYawDeg else universalPose.yawDegrees
     val currentCardinal = Object3DTracker.snapToCardinal(currentYaw).side
     val capturedSides = remember(uiState.wallPlanes) {
-        uiState.wallPlanes.mapNotNull { it.wallSide }.toSet()
+        val sides = mutableSetOf<String>()
+        uiState.wallPlanes.forEach { w ->
+            if (!w.wallSide.isNullOrBlank()) {
+                sides.add(w.wallSide)
+            } else {
+                val deg = Math.toDegrees(kotlin.math.atan2(w.centerX.toDouble(), (-w.centerZ).toDouble())).toFloat()
+                sides.add(Object3DTracker.snapToCardinal(deg).side)
+            }
+        }
+        sides
     }
 
     fun commitSuggestion(
@@ -321,6 +334,7 @@ fun LiveArScanScreen(
                 UniversalCameraSensorLayer(
                     uiState = uiState,
                     pose = universalPose,
+                    sensorEngine = sensorEngine,
                     liveSuggestions = liveSuggestions,
                     tracker = tracker,
                     viewModel = viewModel,
@@ -344,7 +358,13 @@ fun LiveArScanScreen(
             }
         }
 
-        // 2. Instantaneous Live Recognition Bounding Boxes + Labels (always active on both engines!)
+        // 2. Live Video-to-3D Floor-Wall Contour Horizon Ribbon + Recognition Bounding Boxes
+        if (hasCameraPerm && isUsingUniversal && video3DUpdate != null) {
+            VideoContourOverlay(
+                rayHits = video3DUpdate?.rayHits.orEmpty(),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         if (hasCameraPerm && liveSuggestions.isNotEmpty()) {
             LiveSuggestionsOverlay(
                 suggestions = liveSuggestions,
@@ -406,8 +426,11 @@ fun LiveArScanScreen(
                     hasFloor = uiState.floorPlanes.isNotEmpty(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (isUsingUniversal && video3DUpdate?.sceneHintPt?.isNotBlank() == true) {
+                        SensorChip(label = video3DUpdate!!.sceneHintPt, active = true)
+                    }
                     if (trackerStatus is TrackerStatus.Ready) {
-                        SensorChip(label = "IA Ativa", active = true)
+                        SensorChip(label = "IA 3D", active = true)
                     }
                     if (isUsingArCore) {
                         SensorChip(label = "ARCore", active = true)
@@ -507,6 +530,7 @@ fun LiveArScanScreen(
             LiveMiniMapCard(
                 floors = uiState.floorPlanes,
                 walls = uiState.wallPlanes,
+                pointCloud = uiState.pointCloudSamples,
                 trajectory = uiState.trajectory,
                 wifiPoints = uiState.wifiPoints,
                 objects = uiState.scannedObjects,
@@ -610,7 +634,7 @@ fun LiveArScanScreen(
                     if (isUsingUniversal) {
                         OutlinedButton(
                             onClick = {
-                                val seg = tracker.captureOrthogonalWallOrFloor(
+                                val v3d = tracker.processVideoFrame3D(
                                     camX = universalPose.x,
                                     camY = universalPose.y,
                                     camZ = universalPose.z,
@@ -619,23 +643,50 @@ fun LiveArScanScreen(
                                     ambientIntensity = universalPose.ambientIntensity,
                                     activeRoom = uiState.activeRoom,
                                     texturesDir = viewModel.activeTexturesDir(),
-                                    forceWall = universalPose.pitchDegrees >= -24f,
+                                    minIntervalMs = 0L,
                                 )
-                                if (seg != null) {
+                                if (v3d != null && (v3d.floorTiles.isNotEmpty() || v3d.wallSegments.isNotEmpty())) {
                                     viewModel.onCameraPoseUpdated(universalPose.x, universalPose.y, universalPose.z)
                                     viewModel.applyRealSpatialSnapshot(
                                         RealFrameSnapshot(
-                                            floors = if (seg.kind == SurfaceKind.FLOOR) listOf(seg) else emptyList(),
-                                            walls = if (seg.kind == SurfaceKind.WALL) listOf(seg) else emptyList(),
+                                            floors = v3d.floorTiles,
+                                            walls = v3d.wallSegments,
                                             planeObjects = emptyList(),
-                                            pointCloudSamples = emptyList(),
+                                            pointCloudSamples = v3d.pointCloud,
                                             ambientLight = AmbientLightData(universalPose.ambientIntensity, "#FFFFFF"),
                                             usedDepthApi = false,
                                             trackingFloorY = 0f,
                                         ),
                                     )
-                                    val label = if (seg.kind == SurfaceKind.FLOOR) "Piso" else "Parede ${sidePt(seg.wallSide)}"
-                                    viewModel.showToast("Capturado: $label")
+                                    viewModel.showToast("Cena convertida em 3D (${v3d.wallSegments.size} paredes · ${v3d.floorTiles.size} pisos)")
+                                } else {
+                                    val seg = tracker.captureOrthogonalWallOrFloor(
+                                        camX = universalPose.x,
+                                        camY = universalPose.y,
+                                        camZ = universalPose.z,
+                                        yawDegrees = universalPose.yawDegrees,
+                                        pitchDegrees = universalPose.pitchDegrees,
+                                        ambientIntensity = universalPose.ambientIntensity,
+                                        activeRoom = uiState.activeRoom,
+                                        texturesDir = viewModel.activeTexturesDir(),
+                                        forceWall = universalPose.pitchDegrees >= -24f,
+                                    )
+                                    if (seg != null) {
+                                        viewModel.onCameraPoseUpdated(universalPose.x, universalPose.y, universalPose.z)
+                                        viewModel.applyRealSpatialSnapshot(
+                                            RealFrameSnapshot(
+                                                floors = if (seg.kind == SurfaceKind.FLOOR) listOf(seg) else emptyList(),
+                                                walls = if (seg.kind == SurfaceKind.WALL) listOf(seg) else emptyList(),
+                                                planeObjects = emptyList(),
+                                                pointCloudSamples = emptyList(),
+                                                ambientLight = AmbientLightData(universalPose.ambientIntensity, "#FFFFFF"),
+                                                usedDepthApi = false,
+                                                trackingFloorY = 0f,
+                                            ),
+                                        )
+                                        val label = if (seg.kind == SurfaceKind.FLOOR) "Piso" else "Parede ${sidePt(seg.wallSide)}"
+                                        viewModel.showToast("Capturado: $label")
+                                    }
                                 }
                             },
                             shape = RoundedCornerShape(16.dp),
@@ -947,6 +998,7 @@ private fun LiveAutoStatusPill(
 private fun UniversalCameraSensorLayer(
     uiState: ScanUiState,
     pose: UniversalSensorPose,
+    sensorEngine: UniversalSensorEngine,
     liveSuggestions: List<LiveSceneSuggestion>,
     tracker: Object3DTracker,
     viewModel: ScanViewModel,
@@ -955,12 +1007,12 @@ private fun UniversalCameraSensorLayer(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val texturesDir = remember(uiState.activeScanId) { viewModel.activeTexturesDir() }
-    val autoCommittedSides = remember(uiState.activeScanId) { mutableSetOf<String>() }
-    val autoCommittedFloors = remember(uiState.activeScanId) { mutableSetOf<String>() }
     val lastAutoObjMs = remember(uiState.activeScanId) { mutableMapOf<ObjectCategory, Long>() }
-    var lastAutoWallMs by remember { mutableStateOf(0L) }
+    val latestPose by rememberUpdatedState(pose)
+    val latestRoom by rememberUpdatedState(uiState.activeRoom)
     var cameraError by remember { mutableStateOf<String?>(null) }
 
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
@@ -1031,6 +1083,40 @@ private fun UniversalCameraSensorLayer(
                                 }
                             } else bmp
                             tracker.analyzeBitmap(upright)
+                            val p = latestPose
+                            val video3D = tracker.processVideoFrame3D(
+                                camX = p.x,
+                                camY = p.y,
+                                camZ = p.z,
+                                yawDegrees = p.yawDegrees,
+                                pitchDegrees = p.pitchDegrees,
+                                ambientIntensity = p.ambientIntensity,
+                                activeRoom = latestRoom,
+                                texturesDir = texturesDir,
+                            )
+                            if (video3D != null) {
+                                mainExecutor.execute {
+                                    if (video3D.visualForwardMeters > 0f) {
+                                        sensorEngine.applyVisualMotionDelta(video3D.visualForwardMeters)
+                                    }
+                                    if (video3D.floorTiles.isNotEmpty() ||
+                                        video3D.wallSegments.isNotEmpty() ||
+                                        video3D.pointCloud.isNotEmpty()
+                                    ) {
+                                        viewModel.applyRealSpatialSnapshot(
+                                            RealFrameSnapshot(
+                                                floors = video3D.floorTiles,
+                                                walls = video3D.wallSegments,
+                                                planeObjects = emptyList(),
+                                                pointCloudSamples = video3D.pointCloud,
+                                                ambientLight = AmbientLightData(p.ambientIntensity, "#FFFFFF"),
+                                                usedDepthApi = false,
+                                                trackingFloorY = 0f,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
                             upright.recycle()
                         }
                         imageProxy.close()
@@ -1142,7 +1228,7 @@ private fun UniversalCameraSensorLayer(
             }
         }
 
-        // 2. Auto-snap stabilized Doors & Windows onto the active cardinal wall
+        // 2. Auto-snap stabilized Doors & Windows onto the visible corridor wall
         liveSuggestions.filter {
             !it.isFromMediaPipe &&
                 (it.category == ObjectCategory.DOOR || it.category == ObjectCategory.WINDOW) &&
@@ -1164,75 +1250,6 @@ private fun UniversalCameraSensorLayer(
                 if (obj != null) {
                     lastAutoObjMs[archSug.category] = now
                     viewModel.registerDetectedObject3D(obj)
-                }
-            }
-        }
-
-        // 3. Stabilized cardinal walls & floor patches
-        if (now - lastAutoWallMs < 850L) return@LaunchedEffect
-        val stableWall = liveSuggestions.firstOrNull {
-            it.surfaceKind == SurfaceKind.WALL && it.category == ObjectCategory.UNKNOWN && it.stabilityFrames >= 3
-        }
-        val stableFloor = liveSuggestions.firstOrNull {
-            it.surfaceKind == SurfaceKind.FLOOR && it.stabilityFrames >= 3
-        }
-        val cardinal = Object3DTracker.snapToCardinal(pose.yawDegrees).side
-
-        if (stableWall != null && cardinal !in autoCommittedSides && pose.pitchDegrees in -22f..28f) {
-            val wall = tracker.captureOrthogonalWallOrFloor(
-                camX = pose.x,
-                camY = pose.y,
-                camZ = pose.z,
-                yawDegrees = pose.yawDegrees,
-                pitchDegrees = pose.pitchDegrees,
-                ambientIntensity = pose.ambientIntensity,
-                activeRoom = uiState.activeRoom,
-                texturesDir = texturesDir,
-                forceWall = true,
-            )
-            if (wall != null) {
-                autoCommittedSides.add(cardinal)
-                lastAutoWallMs = now
-                viewModel.applyRealSpatialSnapshot(
-                    RealFrameSnapshot(
-                        floors = emptyList(),
-                        walls = listOf(wall),
-                        planeObjects = emptyList(),
-                        pointCloudSamples = emptyList(),
-                        ambientLight = AmbientLightData(pose.ambientIntensity, "#FFFFFF"),
-                        usedDepthApi = false,
-                        trackingFloorY = 0f,
-                    ),
-                )
-            }
-        } else if (stableFloor != null && pose.pitchDegrees < -24f) {
-            val floorKey = "${(pose.x / 1.4f).toInt()}_${(pose.z / 1.4f).toInt()}"
-            if (floorKey !in autoCommittedFloors) {
-                val floor = tracker.captureOrthogonalWallOrFloor(
-                    camX = pose.x,
-                    camY = pose.y,
-                    camZ = pose.z,
-                    yawDegrees = pose.yawDegrees,
-                    pitchDegrees = pose.pitchDegrees,
-                    ambientIntensity = pose.ambientIntensity,
-                    activeRoom = uiState.activeRoom,
-                    texturesDir = texturesDir,
-                    forceWall = false,
-                )
-                if (floor != null) {
-                    autoCommittedFloors.add(floorKey)
-                    lastAutoWallMs = now
-                    viewModel.applyRealSpatialSnapshot(
-                        RealFrameSnapshot(
-                            floors = listOf(floor),
-                            walls = emptyList(),
-                            planeObjects = emptyList(),
-                            pointCloudSamples = emptyList(),
-                            ambientLight = AmbientLightData(pose.ambientIntensity, "#FFFFFF"),
-                            usedDepthApi = false,
-                            trackingFloorY = 0f,
-                        ),
-                    )
                 }
             }
         }
@@ -1525,9 +1542,54 @@ private fun LiveSuggestionsOverlay(
 }
 
 @Composable
+private fun VideoContourOverlay(
+    rayHits: List<VideoRayHit>,
+    modifier: Modifier = Modifier,
+) {
+    if (rayHits.size < 2) return
+    Canvas(modifier = modifier) {
+        val path = Path()
+        rayHits.forEachIndexed { idx, hit ->
+            val x = hit.normX * size.width
+            val y = hit.seamNormY * size.height
+            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        // Soft glowing seam ribbon showing exactly where the AI detects floor -> wall in the video
+        drawPath(
+            path = path,
+            color = AccentEmerald.copy(alpha = 0.72f),
+            style = Stroke(width = 2.4.dp.toPx()),
+        )
+        rayHits.forEach { hit ->
+            val x = hit.normX * size.width
+            val y = hit.seamNormY * size.height
+            val dotColor = if (hit.isOpenCorridor) AccentBlue else AccentEmerald
+            // Vertical depth guide tick down to floor base
+            drawLine(
+                color = dotColor.copy(alpha = 0.35f),
+                start = Offset(x, y),
+                end = Offset(x, (y + 28.dp.toPx()).coerceAtMost(size.height)),
+                strokeWidth = 1.2.dp.toPx(),
+            )
+            drawCircle(
+                color = SurfaceWhite,
+                radius = 4.2.dp.toPx(),
+                center = Offset(x, y),
+            )
+            drawCircle(
+                color = dotColor,
+                radius = 2.8.dp.toPx(),
+                center = Offset(x, y),
+            )
+        }
+    }
+}
+
+@Composable
 private fun LiveMiniMapCard(
     floors: List<CapturedPlaneSegment>,
     walls: List<CapturedPlaneSegment>,
+    pointCloud: List<Point3D>,
     trajectory: List<Point3D>,
     wifiPoints: List<WifiPoint>,
     objects: List<ScannedObject3D>,
@@ -1542,7 +1604,7 @@ private fun LiveMiniMapCard(
         color = SurfaceGlassLight,
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, HairlineBorder),
-        modifier = modifier.size(width = 144.dp, height = 160.dp),
+        modifier = modifier.size(width = 160.dp, height = 176.dp),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Compact clickable 2D | 3D toggle header with generous touch area
@@ -1604,9 +1666,11 @@ private fun LiveMiniMapCard(
                     drawMiniIsometric3D(
                         floors = floors,
                         walls = walls,
+                        pointCloud = pointCloud,
                         objects = objects,
                         camX = cameraX,
                         camZ = cameraZ,
+                        camYawDeg = cameraYawDeg,
                         cx = cx,
                         cz = cz,
                         span = span,
@@ -1721,9 +1785,11 @@ private fun DrawScope.drawMiniPlan2D(
 private fun DrawScope.drawMiniIsometric3D(
     floors: List<CapturedPlaneSegment>,
     walls: List<CapturedPlaneSegment>,
+    pointCloud: List<Point3D>,
     objects: List<ScannedObject3D>,
     camX: Float,
     camZ: Float,
+    camYawDeg: Float,
     cx: Float,
     cz: Float,
     span: Float,
@@ -1737,27 +1803,16 @@ private fun DrawScope.drawMiniIsometric3D(
         return Offset(ix, iy)
     }
 
-    // Subtle ground reference grid
-    val rHalf = span * 0.44f
-    val gPath = Path().apply {
-        val p0 = iso(cx - rHalf, 0f, cz - rHalf)
-        val p1 = iso(cx + rHalf, 0f, cz - rHalf)
-        val p2 = iso(cx + rHalf, 0f, cz + rHalf)
-        val p3 = iso(cx - rHalf, 0f, cz + rHalf)
-        moveTo(p0.x, p0.y); lineTo(p1.x, p1.y); lineTo(p2.x, p2.y); lineTo(p3.x, p3.y); close()
-    }
-    drawPath(gPath, Color(0xFFE2E8F0).copy(alpha = 0.55f))
-    drawPath(gPath, HairlineBorder, style = Stroke(1f))
-
-    // Real floor patches
+    // Real floor tiles (shows exact L/T/U corridor footprint without fake bounding box!)
     floors.forEach { fl ->
-        val fCol = SpatialCatalog.parseColorHex(fl.dominantColorHex, Color(0xFFCBD5E1)).copy(alpha = 0.6f)
-        val half = fl.widthMeters / 2f
+        val fCol = SpatialCatalog.parseColorHex(fl.dominantColorHex, Color(0xFFCBD5E1)).copy(alpha = 0.78f)
+        val hw = fl.widthMeters / 2f
+        val hd = fl.heightMeters / 2f
         val p = Path().apply {
-            val a = iso(fl.centerX - half, 0f, fl.centerZ - half)
-            val b = iso(fl.centerX + half, 0f, fl.centerZ - half)
-            val c = iso(fl.centerX + half, 0f, fl.centerZ + half)
-            val d = iso(fl.centerX - half, 0f, fl.centerZ + half)
+            val a = iso(fl.centerX - hw, 0f, fl.centerZ - hd)
+            val b = iso(fl.centerX + hw, 0f, fl.centerZ - hd)
+            val c = iso(fl.centerX + hw, 0f, fl.centerZ + hd)
+            val d = iso(fl.centerX - hw, 0f, fl.centerZ + hd)
             moveTo(a.x, a.y); lineTo(b.x, b.y); lineTo(c.x, c.y); lineTo(d.x, d.y); close()
         }
         drawPath(p, fCol)
@@ -1773,12 +1828,18 @@ private fun DrawScope.drawMiniIsometric3D(
         val b1 = iso(wall.centerX + dx, 0f, wall.centerZ + dz)
         val t1 = iso(wall.centerX + dx, h, wall.centerZ + dz)
         val t0 = iso(wall.centerX - dx, h, wall.centerZ - dz)
-        val wallFill = SpatialCatalog.parseColorHex(wall.dominantColorHex, Color(0xFFCBD5E1)).copy(alpha = 0.58f)
+        val wallFill = SpatialCatalog.parseColorHex(wall.dominantColorHex, Color(0xFFCBD5E1)).copy(alpha = 0.62f)
         val wp = Path().apply {
             moveTo(b0.x, b0.y); lineTo(b1.x, b1.y); lineTo(t1.x, t1.y); lineTo(t0.x, t0.y); close()
         }
         drawPath(wp, wallFill)
-        drawPath(wp, WallOuter.copy(alpha = 0.72f), style = Stroke(1.2f))
+        drawPath(wp, WallOuter.copy(alpha = 0.78f), style = Stroke(1.2f))
+    }
+
+    // Live RGB 3D point cloud directly from video
+    pointCloud.takeLast(90).forEach { pt ->
+        val col = SpatialCatalog.parseColorHex(pt.colorHex, AccentBlue).copy(alpha = 0.78f)
+        drawCircle(col, radius = 1.4.dp.toPx(), center = iso(pt.x, pt.y.coerceIn(0f, 2.5f), pt.z))
     }
 
     // Real extruded 3D objects, doors, and windows
@@ -1810,8 +1871,12 @@ private fun DrawScope.drawMiniIsometric3D(
         drawPath(top, InkPrimary.copy(alpha = 0.35f), style = Stroke(0.8f))
     }
 
-    // Live camera dot
-    drawCircle(AccentBlue, radius = 3.dp.toPx(), center = iso(camX, 0.2f, camZ))
+    // Live camera dot + facing direction arrow
+    val yawRad = Math.toRadians(camYawDeg.toDouble())
+    val camBase = iso(camX, 0.25f, camZ)
+    val camLook = iso(camX + sin(yawRad).toFloat() * 0.75f, 0.25f, camZ - cos(yawRad).toFloat() * 0.75f)
+    drawLine(AccentBlue, camBase, camLook, strokeWidth = 2.dp.toPx())
+    drawCircle(AccentBlue, radius = 3.2.dp.toPx(), center = camBase)
 }
 
 private fun sidePt(code: String?): String = when (code) {
