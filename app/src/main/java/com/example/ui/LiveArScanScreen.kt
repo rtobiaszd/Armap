@@ -5,10 +5,15 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.hardware.camera2.CameraCharacteristics
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -175,6 +180,9 @@ fun LiveArScanScreen(
     var showManualLabelSheet by remember { mutableStateOf(false) }
     var miniMapShow3D by remember { mutableStateOf(false) }
     var activeArYawDeg by remember { mutableFloatStateOf(0f) }
+    var requestedZoom by remember { mutableFloatStateOf(0.5f) }
+    var actualZoomLabel by remember { mutableStateOf("1x") }
+    var supportsUltraWide by remember { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -316,6 +324,11 @@ fun LiveArScanScreen(
                     liveSuggestions = liveSuggestions,
                     tracker = tracker,
                     viewModel = viewModel,
+                    requestedZoom = requestedZoom,
+                    onZoomCapabilitiesChanged = { hasUw, label ->
+                        supportsUltraWide = hasUw
+                        actualZoomLabel = label
+                    },
                 )
             }
 
@@ -393,10 +406,14 @@ fun LiveArScanScreen(
                     hasFloor = uiState.floorPlanes.isNotEmpty(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (trackerStatus is TrackerStatus.Ready) {
+                        SensorChip(label = "IA Ativa", active = true)
+                    }
                     if (isUsingArCore) {
                         SensorChip(label = "ARCore", active = true)
                         SensorChip(label = if (uiState.usedDepthApi) "Depth" else "Depth —", active = uiState.usedDepthApi)
                     } else {
+                        SensorChip(label = "Zoom $actualZoomLabel", active = requestedZoom < 0.8f)
                         SensorChip(label = String.format(Locale.US, "%.0f°", universalPose.yawDegrees), active = universalPose.hasOrientationSensor)
                         SensorChip(label = "Passos ${universalPose.stepCount}", active = universalPose.stepCount > 0)
                         SensorChip(
@@ -410,6 +427,72 @@ fun LiveArScanScreen(
                         } else "Sem Wi-Fi",
                         active = uiState.wifiReading.isConnected,
                     )
+                }
+            }
+        }
+
+        // Compact 0.5x | 1x Zoom Toggle Pill (CameraX Universal mode)
+        if (isUsingUniversal) {
+            Surface(
+                color = SurfaceGlassLight,
+                shape = RoundedCornerShape(50.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 14.dp, bottom = 160.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val isWideSelected = requestedZoom < 0.8f
+                    Surface(
+                        onClick = {
+                            requestedZoom = 0.5f
+                            if (!supportsUltraWide) {
+                                viewModel.showToast("Este aparelho não possui lente ultra-angular 0.5x")
+                            }
+                        },
+                        color = if (isWideSelected) InkPrimary else Color.Transparent,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp)
+                            .testTag("zoom_05x_button"),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "0.5x",
+                                style = MonoMetricSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                color = if (isWideSelected) SurfaceWhite else InkPrimary,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { requestedZoom = 1.0f },
+                        color = if (!isWideSelected) InkPrimary else Color.Transparent,
+                        shape = RoundedCornerShape(50.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(48.dp)
+                            .testTag("zoom_1x_button"),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "1x",
+                                style = MonoMetricSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                color = if (!isWideSelected) SurfaceWhite else InkPrimary,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -859,6 +942,7 @@ private fun LiveAutoStatusPill(
  * Universal NON-ARCore engine: CameraX live preview + ImageAnalysis + LiveSceneAnalyzer +
  * Orthogonal cardinal N/E/S/W room assembly (zero spaghetti walls!).
  */
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 @Composable
 private fun UniversalCameraSensorLayer(
     uiState: ScanUiState,
@@ -866,6 +950,8 @@ private fun UniversalCameraSensorLayer(
     liveSuggestions: List<LiveSceneSuggestion>,
     tracker: Object3DTracker,
     viewModel: ScanViewModel,
+    requestedZoom: Float,
+    onZoomCapabilitiesChanged: (supportsUltraWide: Boolean, label: String) -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -873,8 +959,15 @@ private fun UniversalCameraSensorLayer(
     val texturesDir = remember(uiState.activeScanId) { viewModel.activeTexturesDir() }
     val autoCommittedSides = remember(uiState.activeScanId) { mutableSetOf<String>() }
     val autoCommittedFloors = remember(uiState.activeScanId) { mutableSetOf<String>() }
+    val lastAutoObjMs = remember(uiState.activeScanId) { mutableMapOf<ObjectCategory, Long>() }
     var lastAutoWallMs by remember { mutableStateOf(0L) }
     var cameraError by remember { mutableStateOf<String?>(null) }
+
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var usingPhysicalWideLens by remember { mutableStateOf(false) }
+    var lastAppliedPreferWide by remember { mutableStateOf<Boolean?>(null) }
 
     DisposableEffect(Unit) {
         onDispose { cameraExecutor.shutdown() }
@@ -889,12 +982,194 @@ private fun UniversalCameraSensorLayer(
         viewModel.onCameraPoseUpdated(pose.x, pose.y, pose.z)
     }
 
-    // Clean stabilized orthogonal auto-capture: ONLY commits a cardinal wall or floor
-    // once the local analyzer stabilizes on it (>= 3 consistent frames)!
+    // Helper: selects the physical back camera with the widest FOV (smallest focalLength/sensorWidth)
+    fun findWidestBackCamera(provider: ProcessCameraProvider): Pair<CameraInfo?, Float> {
+        var widestInfo: CameraInfo? = null
+        var widestRatio = Float.MAX_VALUE
+        var defaultRatio = 1f
+        val backInfos = provider.availableCameraInfos.filter {
+            it.lensFacing == CameraSelector.LENS_FACING_BACK
+        }
+        backInfos.forEachIndexed { idx, info ->
+            val ratio = runCatching {
+                val c2 = Camera2CameraInfo.from(info)
+                val focals = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val sensor = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val f = focals?.minOrNull() ?: return@runCatching Float.MAX_VALUE
+                val sw = sensor?.width?.takeIf { it > 0f } ?: return@runCatching Float.MAX_VALUE
+                f / sw
+            }.getOrDefault(Float.MAX_VALUE)
+            if (idx == 0 && ratio < Float.MAX_VALUE) defaultRatio = ratio
+            if (ratio < widestRatio) {
+                widestRatio = ratio
+                widestInfo = info
+            }
+        }
+        val approxZoom = if (defaultRatio > 0f && widestRatio < Float.MAX_VALUE) {
+            (widestRatio / defaultRatio).coerceIn(0.45f, 1.0f)
+        } else 1.0f
+        return widestInfo to approxZoom
+    }
+
+    fun bindCamera(provider: ProcessCameraProvider, previewView: PreviewView, preferWide: Boolean) {
+        runCatching {
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { imgAnalysis ->
+                    imgAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                        runCatching {
+                            val bmp = imageProxy.toBitmap()
+                            val rotDeg = imageProxy.imageInfo.rotationDegrees.toFloat()
+                            val upright = if (rotDeg != 0f) {
+                                val m = Matrix().apply { postRotate(rotDeg) }
+                                Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
+                                    if (it !== bmp) bmp.recycle()
+                                }
+                            } else bmp
+                            tracker.analyzeBitmap(upright)
+                            upright.recycle()
+                        }
+                        imageProxy.close()
+                    }
+                }
+
+            val defaultSelector = CameraSelector.DEFAULT_BACK_CAMERA
+            provider.unbindAll()
+            val primaryCam = provider.bindToLifecycle(lifecycleOwner, defaultSelector, preview, analysis)
+            val minZ = primaryCam.cameraInfo.zoomState.value?.minZoomRatio ?: 1.0f
+
+            if (preferWide && minZ <= 0.78f) {
+                val target = maxOf(0.5f, minZ)
+                primaryCam.cameraControl.setZoomRatio(target)
+                boundCamera = primaryCam
+                usingPhysicalWideLens = false
+                tracker.updateZoomRatio(target)
+                onZoomCapabilitiesChanged(true, String.format(Locale.US, "%.1fx", target))
+            } else if (preferWide) {
+                // Default camera starts at 1.0x — probe for a separate physical ultrawide back lens!
+                val (widestInfo, approxWideZoom) = findWidestBackCamera(provider)
+                if (widestInfo != null && approxWideZoom < 0.80f) {
+                    val wideId = runCatching { Camera2CameraInfo.from(widestInfo).cameraId }.getOrNull()
+                    val wideSelector = if (wideId != null) {
+                        CameraSelector.Builder()
+                            .addCameraFilter { list ->
+                                list.filter { info ->
+                                    runCatching { Camera2CameraInfo.from(info).cameraId == wideId }.getOrDefault(false)
+                                }
+                            }
+                            .build()
+                    } else null
+
+                    if (wideSelector != null) {
+                        provider.unbindAll()
+                        val wideCam = provider.bindToLifecycle(lifecycleOwner, wideSelector, preview, analysis)
+                        boundCamera = wideCam
+                        usingPhysicalWideLens = true
+                        tracker.updateZoomRatio(approxWideZoom)
+                        onZoomCapabilitiesChanged(true, String.format(Locale.US, "%.1fx", approxWideZoom))
+                        return@runCatching
+                    }
+                }
+                // Device genuinely lacks an ultrawide lens
+                boundCamera = primaryCam
+                usingPhysicalWideLens = false
+                tracker.updateZoomRatio(1.0f)
+                onZoomCapabilitiesChanged(false, "1x")
+            } else {
+                val hasLogicalUw = minZ <= 0.78f
+                val (_, approxWideZoom) = findWidestBackCamera(provider)
+                val hasAnyUw = hasLogicalUw || approxWideZoom < 0.80f
+                primaryCam.cameraControl.setZoomRatio(1.0f)
+                boundCamera = primaryCam
+                usingPhysicalWideLens = false
+                tracker.updateZoomRatio(1.0f)
+                onZoomCapabilitiesChanged(hasAnyUw, "1x")
+            }
+        }.onFailure { err ->
+            cameraError = err.localizedMessage ?: "Câmera indisponível"
+        }
+    }
+
+    // Apply requested zoom dynamically whenever the user taps 0.5x / 1x
+    LaunchedEffect(requestedZoom, cameraProviderRef, previewViewRef) {
+        val provider = cameraProviderRef ?: return@LaunchedEffect
+        val pv = previewViewRef ?: return@LaunchedEffect
+        val preferWide = requestedZoom < 0.8f
+        if (lastAppliedPreferWide == preferWide) return@LaunchedEffect
+        lastAppliedPreferWide = preferWide
+        val cam = boundCamera
+        val minZ = cam?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1.0f
+        if (cam != null && !usingPhysicalWideLens && minZ <= 0.78f) {
+            val target = if (preferWide) maxOf(0.5f, minZ) else 1.0f
+            cam.cameraControl.setZoomRatio(target)
+            tracker.updateZoomRatio(target)
+            onZoomCapabilitiesChanged(true, if (target < 0.8f) String.format(Locale.US, "%.1fx", target) else "1x")
+        } else {
+            bindCamera(provider, pv, preferWide = preferWide)
+        }
+    }
+
+    // Automatic real-time room & 3D object construction:
+    // 1. Orthogonal cardinal walls & floor (only when stabilized >= 3 frames)
+    // 2. Real MediaPipe EfficientDet-Lite0 objects (chairs, tables, sofas, beds, TVs, plants, etc.)
+    // 3. Stabilized Doors & Windows snapped onto the nearest cardinal wall
     LaunchedEffect(liveSuggestions, pose.yawDegrees, pose.pitchDegrees) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastAutoWallMs < 900L) return@LaunchedEffect
 
+        // 1. Auto-create REAL textured 3D objects from neural MediaPipe detections!
+        liveSuggestions.filter { it.isFromMediaPipe && it.confidence >= 0.38f }.forEach { sug ->
+            val lastMs = lastAutoObjMs[sug.category] ?: 0L
+            if (now - lastMs >= 1050L) {
+                val (_, obj) = tracker.commitSuggestionTo3D(
+                    suggestion = sug,
+                    camX = pose.x,
+                    camY = pose.y,
+                    camZ = pose.z,
+                    yawDegrees = pose.yawDegrees,
+                    pitchDegrees = pose.pitchDegrees,
+                    ambientIntensity = pose.ambientIntensity,
+                    activeRoom = uiState.activeRoom,
+                    texturesDir = texturesDir,
+                )
+                if (obj != null) {
+                    lastAutoObjMs[sug.category] = now
+                    viewModel.registerDetectedObject3D(obj)
+                }
+            }
+        }
+
+        // 2. Auto-snap stabilized Doors & Windows onto the active cardinal wall
+        liveSuggestions.filter {
+            !it.isFromMediaPipe &&
+                (it.category == ObjectCategory.DOOR || it.category == ObjectCategory.WINDOW) &&
+                it.stabilityFrames >= 4
+        }.forEach { archSug ->
+            val lastMs = lastAutoObjMs[archSug.category] ?: 0L
+            if (now - lastMs >= 2600L) {
+                val (_, obj) = tracker.commitSuggestionTo3D(
+                    suggestion = archSug,
+                    camX = pose.x,
+                    camY = pose.y,
+                    camZ = pose.z,
+                    yawDegrees = pose.yawDegrees,
+                    pitchDegrees = pose.pitchDegrees,
+                    ambientIntensity = pose.ambientIntensity,
+                    activeRoom = uiState.activeRoom,
+                    texturesDir = texturesDir,
+                )
+                if (obj != null) {
+                    lastAutoObjMs[archSug.category] = now
+                    viewModel.registerDetectedObject3D(obj)
+                }
+            }
+        }
+
+        // 3. Stabilized cardinal walls & floor patches
+        if (now - lastAutoWallMs < 850L) return@LaunchedEffect
         val stableWall = liveSuggestions.firstOrNull {
             it.surfaceKind == SurfaceKind.WALL && it.category == ObjectCategory.UNKNOWN && it.stabilityFrames >= 3
         }
@@ -903,7 +1178,7 @@ private fun UniversalCameraSensorLayer(
         }
         val cardinal = Object3DTracker.snapToCardinal(pose.yawDegrees).side
 
-        if (stableWall != null && cardinal !in autoCommittedSides && pose.pitchDegrees in -20f..26f) {
+        if (stableWall != null && cardinal !in autoCommittedSides && pose.pitchDegrees in -22f..28f) {
             val wall = tracker.captureOrthogonalWallOrFloor(
                 camX = pose.x,
                 camY = pose.y,
@@ -930,7 +1205,7 @@ private fun UniversalCameraSensorLayer(
                     ),
                 )
             }
-        } else if (stableFloor != null && pose.pitchDegrees < -26f) {
+        } else if (stableFloor != null && pose.pitchDegrees < -24f) {
             val floorKey = "${(pose.x / 1.4f).toInt()}_${(pose.z / 1.4f).toInt()}"
             if (floorKey !in autoCommittedFloors) {
                 val floor = tracker.captureOrthogonalWallOrFloor(
@@ -961,22 +1236,6 @@ private fun UniversalCameraSensorLayer(
                 }
             }
         }
-
-        // Fuse real MediaPipe detections (if .tflite exists) using real IMU angles
-        uiState.liveDetections.forEach { det ->
-            tracker.estimateObject3DFromAngles(
-                detection = det,
-                camX = pose.x,
-                camY = pose.y,
-                camZ = pose.z,
-                yawDegrees = pose.yawDegrees,
-                pitchDegrees = pose.pitchDegrees,
-                activeRoom = uiState.activeRoom,
-                texturesDir = texturesDir,
-            )?.let { obj ->
-                viewModel.registerDetectedObject3D(obj)
-            }
-        }
     }
 
     Box(
@@ -986,10 +1245,10 @@ private fun UniversalCameraSensorLayer(
                 detectTapGestures { tap ->
                     val normX = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val normY = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    // If the user taps directly inside a live suggestion box, commit THAT suggestion with its exact label & texture!
                     val hitSug = tracker.latestSuggestions().firstOrNull {
-                        it.surfaceKind == SurfaceKind.OBJECT || it.category == ObjectCategory.DOOR || it.category == ObjectCategory.WINDOW
-                    }?.takeIf { it.boxNorm.contains(normX, normY) }
+                        (it.surfaceKind == SurfaceKind.OBJECT || it.category == ObjectCategory.DOOR || it.category == ObjectCategory.WINDOW) &&
+                            it.boxNorm.contains(normX, normY)
+                    }
                     if (hitSug != null) {
                         val (_, obj) = tracker.commitSuggestionTo3D(
                             suggestion = hitSug,
@@ -1033,41 +1292,15 @@ private fun UniversalCameraSensorLayer(
                 val previewView = PreviewView(ctx).apply {
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                 }
+                previewViewRef = previewView
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
                     runCatching {
                         val cameraProvider = cameraProviderFuture.get()
-                        val preview = Preview.Builder().build().also {
-                            it.setSurfaceProvider(previewView.surfaceProvider)
-                        }
-                        val analysis = ImageAnalysis.Builder()
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also { imgAnalysis ->
-                                imgAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                                    runCatching {
-                                        val bmp = imageProxy.toBitmap()
-                                        val rotDeg = imageProxy.imageInfo.rotationDegrees.toFloat()
-                                        val upright = if (rotDeg != 0f) {
-                                            val m = Matrix().apply { postRotate(rotDeg) }
-                                            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
-                                                if (it !== bmp) bmp.recycle()
-                                            }
-                                        } else bmp
-                                        tracker.analyzeBitmap(upright)
-                                        upright.recycle()
-                                    }
-                                    imageProxy.close()
-                                }
-                            }
-
-                        cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis,
-                        )
+                        val initialPreferWide = requestedZoom < 0.8f
+                        lastAppliedPreferWide = initialPreferWide
+                        cameraProviderRef = cameraProvider
+                        bindCamera(cameraProvider, previewView, preferWide = initialPreferWide)
                     }.onFailure { err ->
                         cameraError = err.localizedMessage ?: "Câmera indisponível"
                     }

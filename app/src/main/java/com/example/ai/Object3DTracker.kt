@@ -98,6 +98,8 @@ class Object3DTracker(
     @Volatile
     private var lastFrameHeight: Int = 480
 
+    private val bitmapLock = Any()
+
     @Volatile
     private var lastCameraBitmap: Bitmap? = null
 
@@ -105,10 +107,19 @@ class Object3DTracker(
     private var lastPitchDegrees: Float = 0f
 
     @Volatile
+    private var activeZoomRatio: Float = 1.0f
+
+    @Volatile
     private var lastMediaPipeDets: List<FrameDetection2D> = emptyList()
+
+    private val lastMediaPipeResultMs = AtomicLong(0L)
 
     fun updatePitchDegrees(pitchDegrees: Float) {
         lastPitchDegrees = pitchDegrees
+    }
+
+    fun updateZoomRatio(zoomRatio: Float) {
+        activeZoomRatio = zoomRatio.coerceIn(0.45f, 8.0f)
     }
 
     fun latestSuggestions(): List<LiveSceneSuggestion> = _liveSuggestions.value
@@ -126,17 +137,19 @@ class Object3DTracker(
             return
         }
 
+        // EfficientDet-Lite0 INT8 is optimized for CPU across ALL Android devices without
+        // GPU/OpenGL EGL context failures on CameraX/ARCore background threads.
+        val cpuAttempt = runCatching { createDetector(Delegate.CPU) }
+        if (cpuAttempt.isSuccess) {
+            objectDetector = cpuAttempt.getOrThrow()
+            _status.value = TrackerStatus.Ready("CPU INT8")
+            return
+        }
+
         val gpuAttempt = runCatching { createDetector(Delegate.GPU) }
         if (gpuAttempt.isSuccess) {
             objectDetector = gpuAttempt.getOrThrow()
             _status.value = TrackerStatus.Ready("GPU")
-            return
-        }
-
-        val cpuAttempt = runCatching { createDetector(Delegate.CPU) }
-        if (cpuAttempt.isSuccess) {
-            objectDetector = cpuAttempt.getOrThrow()
-            _status.value = TrackerStatus.Ready("CPU")
         } else {
             _status.value = TrackerStatus.Error(
                 cpuAttempt.exceptionOrNull()?.localizedMessage ?: "Falha ao carregar MediaPipe",
@@ -156,9 +169,9 @@ class Object3DTracker(
             .setScoreThreshold(SCORE_THRESHOLD)
             .setMaxResults(MAX_RESULTS)
             .setCategoryAllowlist(ObjectCategory.mediaPipeAllowlist)
-            .setResultListener { result, _ ->
+            .setResultListener { result, inputImage ->
                 isProcessing.set(false)
-                handleDetectorResult(result)
+                handleDetectorResult(result, inputImage.width, inputImage.height)
             }
             .setErrorListener { error ->
                 isProcessing.set(false)
@@ -169,22 +182,48 @@ class Object3DTracker(
         return ObjectDetector.createFromOptions(context, options)
     }
 
-    private fun handleDetectorResult(result: ObjectDetectorResult) {
+    private fun handleDetectorResult(
+        result: ObjectDetectorResult,
+        imageW: Int,
+        imageH: Int,
+    ) {
+        val w = imageW.takeIf { it > 0 } ?: lastFrameWidth
+        val h = imageH.takeIf { it > 0 } ?: lastFrameHeight
         val detections = result.detections().mapNotNull { det ->
             val top = det.categories().firstOrNull() ?: return@mapNotNull null
             if (top.score() < SCORE_THRESHOLD) return@mapNotNull null
             val category = ObjectCategory.fromMediaPipeLabel(top.categoryName())
+            if (category == ObjectCategory.UNKNOWN) return@mapNotNull null
             FrameDetection2D(
                 category = category,
                 rawLabel = top.categoryName(),
                 confidence = top.score(),
                 boundingBox = RectF(det.boundingBox()),
-                imageWidth = lastFrameWidth,
-                imageHeight = lastFrameHeight,
+                imageWidth = w,
+                imageHeight = h,
             )
         }
         lastMediaPipeDets = detections
+        lastMediaPipeResultMs.set(SystemClock.uptimeMillis())
         onLiveDetections(detections)
+    }
+
+    private fun freshMediaPipeDetections(nowMs: Long): List<FrameDetection2D> =
+        if (nowMs - lastMediaPipeResultMs.get() <= MEDIAPIPE_STALE_MS) lastMediaPipeDets else emptyList()
+
+    private fun replaceLastBitmap(source: Bitmap) {
+        val copy = runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        synchronized(bitmapLock) {
+            val old = lastCameraBitmap
+            lastCameraBitmap = copy
+            old?.recycle()
+        }
+    }
+
+    private fun snapshotLastBitmap(): Bitmap? = synchronized(bitmapLock) {
+        lastCameraBitmap?.takeIf { !it.isRecycled }?.let { bmp ->
+            runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        }
     }
 
     /**
@@ -215,9 +254,7 @@ class Object3DTracker(
             lastFrameHeight = bitmap.height
 
             // Keep a fresh RGB snapshot for real texture extraction across planes & objects
-            val old = lastCameraBitmap
-            lastCameraBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            old?.recycle()
+            replaceLastBitmap(bitmap)
             lastSurfaceSampleMs.set(now)
 
             if (now - lastSceneAnalyzeMs.get() >= LIVE_SCENE_INTERVAL_MS) {
@@ -228,7 +265,12 @@ class Object3DTracker(
                     pose.getTransformedAxis(2, 1f, zAxis, 0)
                     val fwdY = (-zAxis[1]).coerceIn(-1f, 1f)
                     lastPitchDegrees = Math.toDegrees(kotlin.math.asin(fwdY.toDouble())).toFloat()
-                    _liveSuggestions.value = sceneAnalyzer.analyze(bitmap, lastPitchDegrees, lastMediaPipeDets)
+                    _liveSuggestions.value = sceneAnalyzer.analyze(
+                        bitmap = bitmap,
+                        pitchDegrees = lastPitchDegrees,
+                        mediaPipeDetections = freshMediaPipeDetections(now),
+                        zoomRatio = 1.0f,
+                    )
                 }
             }
 
@@ -248,7 +290,7 @@ class Object3DTracker(
     /**
      * Universal non-ARCore frame feed (from CameraX ImageAnalysis).
      * Stores the live RGB frame for real JPEG texture cropping, runs instant CPU scene analysis,
-     * AND runs MediaPipe if .tflite exists.
+     * AND runs real EfficientDet-Lite0 MediaPipe object detection.
      */
     fun analyzeBitmap(bitmap: Bitmap, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
         val now = SystemClock.uptimeMillis()
@@ -265,17 +307,19 @@ class Object3DTracker(
             lastFrameHeight = bitmap.height
 
             if (needTextureSample) {
-                val old = lastCameraBitmap
-                val stableCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                lastCameraBitmap = stableCopy
-                old?.recycle()
+                replaceLastBitmap(bitmap)
                 lastSurfaceSampleMs.set(now)
             }
 
             if (needSceneAnalysis) {
                 lastSceneAnalyzeMs.set(now)
                 runCatching {
-                    _liveSuggestions.value = sceneAnalyzer.analyze(bitmap, lastPitchDegrees, lastMediaPipeDets)
+                    _liveSuggestions.value = sceneAnalyzer.analyze(
+                        bitmap = bitmap,
+                        pitchDegrees = lastPitchDegrees,
+                        mediaPipeDetections = freshMediaPipeDetections(now),
+                        zoomRatio = activeZoomRatio,
+                    )
                 }
             }
 
@@ -692,10 +736,10 @@ class Object3DTracker(
         roomHalfWidth: Float = 1.85f,
         roomHalfLength: Float = 1.85f,
     ): CapturedPlaneSegment? {
-        val camBitmap = lastCameraBitmap ?: return null
+        val camBitmap = snapshotLastBitmap() ?: return null
         val cardinal = snapToCardinal(yawDegrees)
-
-        return if (!forceWall && pitchDegrees < -24f) {
+        try {
+            return if (!forceWall && pitchDegrees < -24f) {
             val yawRad = Math.toRadians(yawDegrees.toDouble())
             val downAngle = Math.toRadians((-pitchDegrees).toDouble()).coerceIn(0.32, 1.35)
             val dist = (camY / kotlin.math.tan(downAngle)).toFloat().coerceIn(0.55f, 2.80f)
@@ -801,6 +845,9 @@ class Object3DTracker(
         } else {
             null
         }
+        } finally {
+            camBitmap.recycle()
+        }
     }
 
     /**
@@ -846,17 +893,26 @@ class Object3DTracker(
             return wall to null
         }
 
-        val camBitmap = lastCameraBitmap
+        val camBitmap = snapshotLastBitmap()
         val id = UUID.randomUUID().toString()
-        val appearance = if (camBitmap != null) {
-            val bmpBox = RectF(
-                suggestion.boxNorm.left * camBitmap.width,
-                suggestion.boxNorm.top * camBitmap.height,
-                suggestion.boxNorm.right * camBitmap.width,
-                suggestion.boxNorm.bottom * camBitmap.height,
-            )
-            SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "sug_$id")
-        } else null
+        val appearance = try {
+            if (camBitmap != null) {
+                val bmpBox = RectF(
+                    suggestion.boxNorm.left * camBitmap.width,
+                    suggestion.boxNorm.top * camBitmap.height,
+                    suggestion.boxNorm.right * camBitmap.width,
+                    suggestion.boxNorm.bottom * camBitmap.height,
+                )
+                SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "sug_$id")
+            } else null
+        } finally {
+            camBitmap?.recycle()
+        }
+
+        val fovH = horizontalFovDegrees(activeZoomRatio)
+        val fovV = verticalFovDegrees(activeZoomRatio)
+        val tanHalfV = kotlin.math.tan(Math.toRadians((fovV / 2f).toDouble())).toFloat()
+        val tanHalfH = kotlin.math.tan(Math.toRadians((fovH / 2f).toDouble())).toFloat()
 
         val cardinal = snapToCardinal(yawDegrees)
         val isArchitectural = targetCat == ObjectCategory.DOOR || targetCat == ObjectCategory.WINDOW
@@ -866,9 +922,12 @@ class Object3DTracker(
         val oz: Float
         val oy: Float
         val rotY: Float
+        val estW: Float
+        val estH: Float
+        val estD: Float
         if (isArchitectural) {
-            // Snap Doors & Windows cleanly onto the nearest cardinal room wall
-            val alongOffset = (normCenterX * 2.1f).coerceIn(-roomHalfWidth + 0.55f, roomHalfWidth - 0.55f)
+            // Snap Doors & Windows cleanly onto the nearest cardinal room wall with FOV-scaled position
+            val alongOffset = (normCenterX * 2.8f * (fovH / 60f)).coerceIn(-roomHalfWidth + 0.55f, roomHalfWidth - 0.55f)
             when (cardinal.side) {
                 "N" -> { ox = camX * 0.25f + alongOffset; oz = camZ * 0.25f - roomHalfLength + 0.04f }
                 "S" -> { ox = camX * 0.25f - alongOffset; oz = camZ * 0.25f + roomHalfLength - 0.04f }
@@ -877,28 +936,37 @@ class Object3DTracker(
             }
             oy = if (targetCat == ObjectCategory.WINDOW) 1.0f else 0f
             rotY = cardinal.wallRotY
+            estW = targetCat.defaultWidth
+            estH = targetCat.defaultHeight
+            estD = targetCat.defaultDepth
         } else {
-            val boxH = suggestion.boxNorm.height().coerceIn(0.14f, 0.90f)
-            val estDist = (targetCat.defaultHeight / (boxH * 0.95f)).coerceIn(0.85f, 3.40f)
-            val objYawRad = Math.toRadians((yawDegrees + normCenterX * 56f).toDouble())
+            // True pinhole projection respecting active zoom FOV (0.5x ultrawide vs 1.0x standard)
+            val boxH = suggestion.boxNorm.height().coerceIn(0.08f, 0.90f)
+            val boxW = suggestion.boxNorm.width().coerceIn(0.08f, 0.92f)
+            val estDist = (targetCat.defaultHeight / (2f * boxH * tanHalfV)).coerceIn(0.75f, 4.50f)
+            val objYawRad = Math.toRadians((yawDegrees + normCenterX * fovH).toDouble())
             ox = camX + kotlin.math.sin(objYawRad).toFloat() * estDist
             oz = camZ - kotlin.math.cos(objYawRad).toFloat() * estDist
             oy = 0f
             rotY = cardinal.wallRotY
+            estW = (2f * estDist * boxW * tanHalfH).coerceIn(targetCat.minWidth, targetCat.maxWidth)
+            estH = (2f * estDist * boxH * tanHalfV).coerceIn(targetCat.minHeight, targetCat.maxHeight)
+            estD = (targetCat.defaultDepth * (estW / targetCat.defaultWidth))
+                .coerceIn(targetCat.defaultDepth * 0.65f, targetCat.defaultDepth * 1.40f)
         }
 
         val obj = ScannedObject3D(
             id = id,
             category = targetCat,
             displayName = targetCat.displayNamePt,
-            confidence = suggestion.confidence.coerceAtLeast(0.75f),
+            confidence = suggestion.confidence.coerceAtLeast(0.60f),
             x = round2(ox),
             y = round2(oy),
             z = round2(oz),
             rotationYDegrees = rotY,
-            widthMeters = round2(targetCat.defaultWidth),
-            depthMeters = round2(targetCat.defaultDepth),
-            heightMeters = round2(targetCat.defaultHeight),
+            widthMeters = round2(estW),
+            depthMeters = round2(estD),
+            heightMeters = round2(estH),
             roomName = activeRoom,
             detectionCount = 1,
             dominantColorHex = appearance?.dominantColorHex ?: suggestion.dominantColorHex,
@@ -949,26 +1017,30 @@ class Object3DTracker(
         activeRoom: String,
         texturesDir: File?,
     ): ScannedObject3D? = runCatching {
-        val camBitmap = lastCameraBitmap ?: return null
+        val camBitmap = snapshotLastBitmap() ?: return null
         val box = detection.boundingBox
         val imgW = detection.imageWidth.coerceAtLeast(1).toFloat()
         val imgH = detection.imageHeight.coerceAtLeast(1).toFloat()
         val cat = detection.category
 
-        // Approximate pinhole distance using known category typical height vs apparent box height
-        val boxFracH = (box.height() / imgH).coerceIn(0.10f, 0.92f)
-        val estDist = (cat.defaultHeight / (boxFracH * 0.95f)).coerceIn(0.85f, 4.80f)
+        val fovH = horizontalFovDegrees(activeZoomRatio)
+        val fovV = verticalFovDegrees(activeZoomRatio)
+        val tanHalfV = kotlin.math.tan(Math.toRadians((fovV / 2f).toDouble())).toFloat()
+        val tanHalfH = kotlin.math.tan(Math.toRadians((fovH / 2f).toDouble())).toFloat()
 
-        // Offset yaw horizontally based on box center X inside ~60° horizontal FOV
+        // Accurate pinhole distance respecting active zoom (0.5x ultrawide vs 1.0x)
+        val boxFracH = (box.height() / imgH).coerceIn(0.08f, 0.92f)
+        val estDist = (cat.defaultHeight / (2f * boxFracH * tanHalfV)).coerceIn(0.75f, 4.80f)
+
         val normX = (box.centerX() / imgW) - 0.5f
-        val objYawRad = Math.toRadians((yawDegrees + normX * 58f).toDouble())
+        val objYawRad = Math.toRadians((yawDegrees + normX * fovH).toDouble())
         val ox = camX + kotlin.math.sin(objYawRad).toFloat() * estDist
         val oz = camZ - kotlin.math.cos(objYawRad).toFloat() * estDist
 
-        val boxFracW = (box.width() / imgW).coerceIn(0.10f, 0.95f)
-        val estW = (estDist * boxFracW * 1.05f).coerceIn(cat.minWidth, cat.maxWidth)
-        val estH = (estDist * boxFracH * 0.95f).coerceIn(cat.minHeight, cat.maxHeight)
-        val estD = (cat.defaultDepth * (estW / cat.defaultWidth)).coerceIn(cat.defaultDepth * 0.7f, cat.defaultDepth * 1.3f)
+        val boxFracW = (box.width() / imgW).coerceIn(0.08f, 0.95f)
+        val estW = (2f * estDist * boxFracW * tanHalfH).coerceIn(cat.minWidth, cat.maxWidth)
+        val estH = (2f * estDist * boxFracH * tanHalfV).coerceIn(cat.minHeight, cat.maxHeight)
+        val estD = (cat.defaultDepth * (estW / cat.defaultWidth)).coerceIn(cat.defaultDepth * 0.65f, cat.defaultDepth * 1.35f)
 
         val id = UUID.randomUUID().toString()
         val bmpBox = RectF(
@@ -977,8 +1049,13 @@ class Object3DTracker(
             box.right * (camBitmap.width / imgW),
             box.bottom * (camBitmap.height / imgH),
         )
-        val appearance = SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "ump_$id")
+        val appearance = try {
+            SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "ump_$id")
+        } finally {
+            camBitmap.recycle()
+        }
 
+        val cardinalRot = snapToCardinal(yawDegrees).wallRotY
         ScannedObject3D(
             id = id,
             category = cat,
@@ -987,7 +1064,7 @@ class Object3DTracker(
             x = round2(ox),
             y = 0f,
             z = round2(oz),
-            rotationYDegrees = round2((yawDegrees + 180f) % 360f),
+            rotationYDegrees = cardinalRot,
             widthMeters = round2(estW),
             depthMeters = round2(estD),
             heightMeters = round2(estH),
@@ -1018,16 +1095,18 @@ class Object3DTracker(
         activeRoom: String,
         texturesDir: File?,
     ): ScannedObject3D? {
-        val camBitmap = lastCameraBitmap ?: return null
+        val camBitmap = snapshotLastBitmap() ?: return null
         val normX = (screenX / viewWidth.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val normY = (screenY / viewHeight.coerceAtLeast(1f)).coerceIn(0f, 1f)
 
-        val yawOffsetDeg = (normX - 0.5f) * 58f
-        val pitchOffsetDeg = (0.5f - normY) * 44f
+        val fovH = horizontalFovDegrees(activeZoomRatio)
+        val fovV = verticalFovDegrees(activeZoomRatio)
+        val yawOffsetDeg = (normX - 0.5f) * fovH
+        val pitchOffsetDeg = (0.5f - normY) * fovV
         val totalPitchDeg = (pitchDegrees + pitchOffsetDeg).coerceIn(-80f, 35f)
         val dist = if (totalPitchDeg < -8f) {
             val downRad = Math.toRadians((-totalPitchDeg).toDouble()).coerceIn(0.16, 1.35)
-            ((camY - 0.35f).coerceAtLeast(0.4f) / kotlin.math.tan(downRad)).toFloat().coerceIn(0.85f, 3.80f)
+            ((camY - 0.35f).coerceAtLeast(0.4f) / kotlin.math.tan(downRad)).toFloat().coerceIn(0.80f, 4.20f)
         } else {
             1.85f
         }
@@ -1039,14 +1118,18 @@ class Object3DTracker(
         val id = UUID.randomUUID().toString()
         val u = normX * camBitmap.width
         val v = normY * camBitmap.height
-        val appearance = SurfaceTextureExtractor.extractAppearanceAtCenter(
-            bitmap = camBitmap,
-            centerU = u,
-            centerV = v,
-            patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.14f,
-            texturesDir = texturesDir,
-            fileKey = "utap_$id",
-        )
+        val appearance = try {
+            SurfaceTextureExtractor.extractAppearanceAtCenter(
+                bitmap = camBitmap,
+                centerU = u,
+                centerV = v,
+                patchHalfPx = min(camBitmap.width, camBitmap.height) * 0.14f,
+                texturesDir = texturesDir,
+                fileKey = "utap_$id",
+            )
+        } finally {
+            camBitmap.recycle()
+        }
 
         val approxH = if (totalPitchDeg > 5f) 1.45f else 0.78f
         val cat = inferCategoryFromDimensions(0.75f, 0.65f, approxH)
@@ -1058,7 +1141,7 @@ class Object3DTracker(
             x = round2(ox),
             y = 0f,
             z = round2(oz),
-            rotationYDegrees = round2((yawDegrees + 180f) % 360f),
+            rotationYDegrees = snapToCardinal(yawDegrees).wallRotY,
             widthMeters = 0.75f,
             depthMeters = 0.65f,
             heightMeters = approxH,
@@ -1075,8 +1158,10 @@ class Object3DTracker(
     fun release() {
         runCatching { objectDetector?.close() }
         objectDetector = null
-        lastCameraBitmap?.recycle()
-        lastCameraBitmap = null
+        synchronized(bitmapLock) {
+            lastCameraBitmap?.recycle()
+            lastCameraBitmap = null
+        }
         isProcessing.set(false)
     }
 
@@ -1168,12 +1253,25 @@ class Object3DTracker(
 
     companion object {
         const val MODEL_ASSET_NAME = "efficientdet_lite0.tflite"
-        const val SCORE_THRESHOLD = 0.50f
-        const val MAX_RESULTS = 8
-        const val INFERENCE_INTERVAL_MS = 320L
-        const val SURFACE_SAMPLE_INTERVAL_MS = 480L
-        const val LIVE_SCENE_INTERVAL_MS = 220L
+        const val SCORE_THRESHOLD = 0.36f
+        const val MAX_RESULTS = 10
+        const val INFERENCE_INTERVAL_MS = 260L
+        const val SURFACE_SAMPLE_INTERVAL_MS = 420L
+        const val LIVE_SCENE_INTERVAL_MS = 180L
+        const val MEDIAPIPE_STALE_MS = 1100L
         const val SPATIAL_NMS_RADIUS_METERS = 0.68f
+
+        fun horizontalFovDegrees(zoomRatio: Float): Float {
+            val z = zoomRatio.coerceIn(0.45f, 4.0f)
+            val halfRad = kotlin.math.atan(kotlin.math.tan(Math.toRadians(30.0)) / z)
+            return Math.toDegrees(halfRad * 2.0).toFloat().coerceIn(22f, 118f)
+        }
+
+        fun verticalFovDegrees(zoomRatio: Float): Float {
+            val z = zoomRatio.coerceIn(0.45f, 4.0f)
+            val halfRad = kotlin.math.atan(kotlin.math.tan(Math.toRadians(23.0)) / z)
+            return Math.toDegrees(halfRad * 2.0).toFloat().coerceIn(18f, 98f)
+        }
 
         fun snapToCardinal(yawDegrees: Float): CardinalInfo {
             val norm = ((yawDegrees % 360f) + 360f) % 360f
@@ -1195,10 +1293,15 @@ class Object3DTracker(
             candidate: ScannedObject3D,
             radiusMeters: Float = SPATIAL_NMS_RADIUS_METERS,
         ): List<ScannedObject3D> {
+            val effectiveRadius = if (candidate.category == ObjectCategory.CHAIR || candidate.category == ObjectCategory.PLANT) {
+                minOf(radiusMeters, 0.50f)
+            } else {
+                radiusMeters
+            }
             val matchIndex = existing.indexOfFirst { item ->
                 val dist = hypot((item.x - candidate.x).toDouble(), (item.z - candidate.z).toDouble())
-                (item.category == candidate.category && dist < radiusMeters) ||
-                    (item.captureSource != candidate.captureSource && dist < 0.48)
+                (item.category == candidate.category && dist < effectiveRadius) ||
+                    (item.captureSource != candidate.captureSource && dist < 0.44)
             }
             if (matchIndex < 0) return existing + candidate
 
@@ -1207,7 +1310,7 @@ class Object3DTracker(
             val totalW = prevW + 1f
 
             // Prefer MediaPipe semantic category or USER_TAP label over generic geometric label
-            val preferCandidateCat = (candidate.captureSource.startsWith("MEDIAPIPE") && !current.captureSource.startsWith("MEDIAPIPE")) ||
+            val preferCandidateCat = (candidate.captureSource.contains("MEDIAPIPE") && !current.captureSource.contains("MEDIAPIPE")) ||
                 (candidate.captureSource == "TOQUE_AR" && current.captureSource == "ARCORE_PLANE+DEPTH") ||
                 candidate.confidence > current.confidence + 0.08f
 

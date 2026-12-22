@@ -59,14 +59,15 @@ enum class ObjectCategory(
 
     companion object {
         fun fromMediaPipeLabel(rawLabel: String): ObjectCategory = when (rawLabel.lowercase().trim()) {
-            "couch", "sofa" -> SOFA
+            "couch", "sofa", "bench" -> SOFA
             "bed" -> BED
             "dining table", "table" -> DINING_TABLE
             "chair" -> CHAIR
-            "tv", "monitor" -> TV
+            "tv", "monitor", "laptop" -> TV
             "refrigerator", "fridge" -> REFRIGERATOR
             "desk" -> DESK
             "wardrobe", "cabinet" -> WARDROBE
+            "sink", "oven", "microwave", "toilet" -> COUNTER
             "potted plant", "plant" -> PLANT
             "door" -> DOOR
             "window" -> WINDOW
@@ -75,11 +76,17 @@ enum class ObjectCategory(
 
         val mediaPipeAllowlist: List<String> = listOf(
             "couch",
+            "bench",
             "bed",
             "dining table",
             "chair",
             "tv",
+            "laptop",
             "refrigerator",
+            "oven",
+            "microwave",
+            "sink",
+            "toilet",
             "potted plant",
         )
     }
