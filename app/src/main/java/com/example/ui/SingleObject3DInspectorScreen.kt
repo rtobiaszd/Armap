@@ -1,8 +1,10 @@
 package com.example.ui
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,12 +42,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ScannedObject3D
+import com.example.model.SpatialCatalog
 import com.example.render3d.FurnitureMeshFactory
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.CanvasLight
@@ -62,6 +69,7 @@ import com.example.ui.theme.MonoMetricLarge
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.theme.SurfaceSoft
 import com.example.ui.theme.SurfaceWhite
+import com.google.android.filament.Texture
 import io.github.sceneview.Scene
 import io.github.sceneview.math.Position
 import io.github.sceneview.math.Size as SvSize
@@ -71,6 +79,7 @@ import io.github.sceneview.rememberCameraNode
 import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
 import io.github.sceneview.rememberNodes
+import java.io.File
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.max
@@ -85,7 +94,17 @@ fun SingleObject3DInspectorScreen(
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
-    var useFilament by remember { mutableStateOf(false) }
+    val hasRealTexture = remember(obj.texturePath) {
+        obj.texturePath?.let { File(it).exists() } == true
+    }
+    var useFilament by remember(hasRealTexture) { mutableStateOf(hasRealTexture) }
+
+    val texturePreview = remember(obj.texturePath) {
+        obj.texturePath?.let { p ->
+            val f = File(p)
+            if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull() else null
+        }
+    }
 
     Column(
         modifier = modifier
@@ -94,7 +113,6 @@ fun SingleObject3DInspectorScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -113,9 +131,9 @@ fun SingleObject3DInspectorScreen(
                         color = InkPrimary,
                     )
                     Text(
-                        text = obj.roomName,
+                        text = "${obj.roomName} · ${obj.captureSource}",
                         style = MonoMetricSmall.copy(fontSize = 10.sp),
-                        color = InkSecondary,
+                        color = AccentBlue,
                     )
                 }
             }
@@ -140,12 +158,11 @@ fun SingleObject3DInspectorScreen(
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(5.dp))
-                    Text(if (useFilament) "3D" else "CAD", style = MonoMetricSmall, color = InkPrimary)
+                    Text(if (useFilament) "Textura 3D" else "CAD", style = MonoMetricSmall, color = InkPrimary)
                 }
             }
         }
 
-        // Light Studio Stage with 0.5m Floor Grid
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -153,7 +170,7 @@ fun SingleObject3DInspectorScreen(
                 .testTag("single_object_3d_stage"),
         ) {
             if (useFilament) {
-                IsolatedLightFilamentStage(obj = obj)
+                IsolatedTexturedFilamentStage(obj = obj)
             } else {
                 IsolatedLightIsometricStage(obj = obj)
             }
@@ -167,15 +184,41 @@ fun SingleObject3DInspectorScreen(
                     .padding(14.dp),
             ) {
                 Text(
-                    text = "Grade: 0.50m",
+                    text = "Grade: 0.50m · Rugosidade: ${String.format(Locale.US, "%.2f", obj.roughness)}",
                     style = MonoMetricSmall,
                     color = InkSecondary,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
+
+            if (texturePreview != null) {
+                Surface(
+                    color = SurfaceWhite,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(14.dp),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(6.dp),
+                    ) {
+                        Image(
+                            bitmap = texturePreview,
+                            contentDescription = "Textura real capturada pela câmera",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text("Textura real", style = MonoMetricSmall.copy(fontSize = 8.sp), color = InkSecondary)
+                    }
+                }
+            }
         }
 
-        // Clean White Dimensions & Export Sheet
         Surface(
             color = SurfaceWhite,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -186,8 +229,21 @@ fun SingleObject3DInspectorScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                // Real captured RGB swatch strip
+                if (obj.dominantColorHex != null || obj.secondaryColorHex != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ColorChip("Cor base", obj.dominantColorHex)
+                        if (obj.secondaryColorHex != null) {
+                            ColorChip("Secundária", obj.secondaryColorHex)
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -219,9 +275,43 @@ fun SingleObject3DInspectorScreen(
 }
 
 @Composable
-private fun IsolatedLightFilamentStage(obj: ScannedObject3D) {
+private fun ColorChip(label: String, hex: String?) {
+    Surface(
+        color = SurfaceSoft,
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(SpatialCatalog.parseColorHex(hex, InkSecondary)),
+            )
+            Text(
+                text = "$label ${hex ?: "—"}",
+                style = MonoMetricSmall.copy(fontSize = 10.sp),
+                color = InkPrimary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun IsolatedTexturedFilamentStage(obj: ScannedObject3D) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
+    val createdTextures = remember { mutableListOf<Texture>() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            createdTextures.forEach { runCatching { engine.destroyTexture(it) } }
+            createdTextures.clear()
+        }
+    }
 
     val maxDim = maxOf(obj.widthMeters, obj.depthMeters, obj.heightMeters).coerceAtLeast(0.8f)
     val cameraNode = rememberCameraNode(engine) {
@@ -238,6 +328,9 @@ private fun IsolatedLightFilamentStage(obj: ScannedObject3D) {
 
     remember(obj) {
         nodes.clear()
+        createdTextures.forEach { runCatching { engine.destroyTexture(it) } }
+        createdTextures.clear()
+
         val gridHalf = 2.0f
         val step = 0.5f
         val gridMat = materialLoader.createColorInstance(Color(0xFFCBD5E1), metallic = 0f, roughness = 0.8f)
@@ -252,7 +345,14 @@ private fun IsolatedLightFilamentStage(obj: ScannedObject3D) {
         }
 
         val centeredObj = obj.copy(x = 0f, y = 0f, z = 0f, rotationYDegrees = 0f)
-        nodes.add(FurnitureMeshFactory.buildNode(engine, materialLoader, centeredObj))
+        nodes.add(
+            FurnitureMeshFactory.buildNode(
+                engine = engine,
+                materialLoader = materialLoader,
+                obj = centeredObj,
+                createdTextures = createdTextures,
+            ),
+        )
         true
     }
 

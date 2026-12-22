@@ -2,18 +2,19 @@ package com.example.ai
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.YuvImage
-import android.media.Image
 import android.os.SystemClock
+import com.example.model.CapturedPlaneSegment
 import com.example.model.ObjectCategory
+import com.example.model.Point2D
+import com.example.model.Point3D
 import com.example.model.ScannedObject3D
+import com.example.model.SurfaceKind
 import com.google.ar.core.Frame
 import com.google.ar.core.Plane
 import com.google.ar.core.Point
+import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
@@ -23,12 +24,16 @@ import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -51,13 +56,33 @@ data class FrameDetection2D(
     val estimatedHeightMeters: Float = category.defaultHeight,
 )
 
+data class RealFrameSnapshot(
+    val floors: List<CapturedPlaneSegment>,
+    val walls: List<CapturedPlaneSegment>,
+    val planeObjects: List<ScannedObject3D>,
+    val pointCloudSamples: List<Point3D>,
+    val ambientLight: AmbientLightData?,
+    val usedDepthApi: Boolean,
+    val trackingFloorY: Float,
+)
+
+/**
+ * Multi-sensor real spatial capture engine cross-referencing:
+ * 1. ARCore Horizontal & Vertical Plane polygons (floors, walls, furniture tops)
+ * 2. ARCore Depth API (16-bit millimeter depth map when supported)
+ * 3. ARCore PointCloud (3D world feature points)
+ * 4. ARCore CameraImage (real RGB dominant color, roughness & cropped JPEG textures)
+ * 5. ARCore LightEstimate (real environmental lighting)
+ * 6. MediaPipe ObjectDetector (when efficientdet_lite0.tflite is bundled in assets/)
+ */
 class Object3DTracker(
     private val context: Context,
     private val onLiveDetections: (List<FrameDetection2D>) -> Unit,
 ) {
     private var objectDetector: ObjectDetector? = null
     private val isProcessing = AtomicBoolean(false)
-    private val lastTimestampMs = AtomicLong(0L)
+    private val lastInferenceMs = AtomicLong(0L)
+    private val lastSurfaceSampleMs = AtomicLong(0L)
 
     private val _status = MutableStateFlow<TrackerStatus>(TrackerStatus.Idle)
     val status: StateFlow<TrackerStatus> = _status.asStateFlow()
@@ -67,6 +92,9 @@ class Object3DTracker(
 
     @Volatile
     private var lastFrameHeight: Int = 480
+
+    @Volatile
+    private var lastCameraBitmap: Bitmap? = null
 
     fun initialize() {
         if (objectDetector != null) return
@@ -141,45 +169,261 @@ class Object3DTracker(
         onLiveDetections(detections)
     }
 
+    /**
+     * Grabs a real camera frame for both MediaPipe inference AND real RGB texture sampling.
+     */
     fun analyzeFrame(frame: Frame, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
-        val detector = objectDetector ?: return
         val now = SystemClock.uptimeMillis()
-        if (now - lastTimestampMs.get() < minIntervalMs) return
-        if (!isProcessing.compareAndSet(false, true)) return
+        val needInference = objectDetector != null &&
+            (now - lastInferenceMs.get() >= minIntervalMs) &&
+            isProcessing.compareAndSet(false, true)
+        val needTextureSample = (now - lastSurfaceSampleMs.get() >= SURFACE_SAMPLE_INTERVAL_MS)
+
+        if (!needInference && !needTextureSample) return
 
         val cameraImage = runCatching { frame.acquireCameraImage() }.getOrNull()
         if (cameraImage == null) {
-            isProcessing.set(false)
+            if (needInference) isProcessing.set(false)
             return
         }
 
         try {
-            val bitmap = yuvToBitmap(cameraImage)
+            val bitmap = SurfaceTextureExtractor.yuvImageToBitmap(cameraImage)
             if (bitmap == null) {
-                isProcessing.set(false)
+                if (needInference) isProcessing.set(false)
                 return
             }
             lastFrameWidth = bitmap.width
             lastFrameHeight = bitmap.height
-            val mpImage = BitmapImageBuilder(bitmap).build()
-            val monotonicTs = maxOf(now, lastTimestampMs.get() + 1L)
-            lastTimestampMs.set(monotonicTs)
-            detector.detectAsync(mpImage, monotonicTs)
+
+            // Keep a fresh RGB snapshot for real texture extraction across planes & objects
+            val old = lastCameraBitmap
+            lastCameraBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            old?.recycle()
+            lastSurfaceSampleMs.set(now)
+
+            if (needInference) {
+                val mpImage = BitmapImageBuilder(bitmap).build()
+                val monotonicTs = maxOf(now, lastInferenceMs.get() + 1L)
+                lastInferenceMs.set(monotonicTs)
+                objectDetector?.detectAsync(mpImage, monotonicTs)
+            }
         } catch (_: Throwable) {
-            isProcessing.set(false)
+            if (needInference) isProcessing.set(false)
         } finally {
             runCatching { cameraImage.close() }
         }
     }
 
     /**
-     * Projects a 2D MediaPipe bounding box into real 3D coordinates (meters) using ARCore hitTest
-     * on the center AND left/right/top/bottom edges (with pinhole depth fallback from camera intrinsics).
+     * Cross-references ALL live ARCore signals in a single pass:
+     * - Tracked horizontal planes (real floor height + real elevated table/bed/counter objects)
+     * - Tracked vertical planes (real walls with real RGB colors & cropped camera textures)
+     * - PointCloud 3D points (high-confidence spatial samples)
+     * - Depth API presence
+     * - Environmental LightEstimate
+     */
+    fun captureRealSpatialSnapshot(
+        session: Session,
+        frame: Frame,
+        activeRoom: String,
+        texturesDir: File?,
+        existingFloorTextures: Map<String, String?>,
+        existingWallTextures: Map<String, String?>,
+        existingObjTextures: Map<String, String?>,
+    ): RealFrameSnapshot {
+        val camBitmap = lastCameraBitmap
+        val ambient = SurfaceTextureExtractor.readAmbientLight(frame)
+        val lightIntensity = ambient?.intensity ?: 1.0f
+
+        val allPlanes = runCatching {
+            session.getAllTrackables(Plane::class.java)
+                .filter { it.trackingState == TrackingState.TRACKING && it.subsumedBy == null }
+        }.getOrDefault(emptyList())
+
+        // Determine the true floor Y as the lowest large upward horizontal plane (fallback: camY - 1.35m)
+        val horizontalUp = allPlanes.filter { it.type == Plane.Type.HORIZONTAL_UPWARD_FACING }
+        val floorPlanesRaw = horizontalUp.filter {
+            it.extentX * it.extentZ >= 0.45f
+        }
+        val floorY = floorPlanesRaw.minOfOrNull { it.centerPose.ty() }
+            ?: horizontalUp.minOfOrNull { it.centerPose.ty() }
+            ?: (frame.camera.pose.ty() - 1.35f)
+
+        val floors = mutableListOf<CapturedPlaneSegment>()
+        val walls = mutableListOf<CapturedPlaneSegment>()
+        val planeObjects = mutableListOf<ScannedObject3D>()
+
+        allPlanes.forEach { plane ->
+            val id = "plane_${System.identityHashCode(plane)}"
+            val pose = plane.centerPose
+            val cx = pose.tx()
+            val cy = pose.ty()
+            val cz = pose.tz()
+            val extX = plane.extentX.coerceAtLeast(0.15f)
+            val extZ = plane.extentZ.coerceAtLeast(0.15f)
+
+            val yAxis = FloatArray(3)
+            pose.getTransformedAxis(1, 1f, yAxis, 0)
+            val zAxis = FloatArray(3)
+            pose.getTransformedAxis(2, 1f, zAxis, 0)
+
+            val polygon = extractWorldPolygonXZ(plane)
+
+            when (plane.type) {
+                Plane.Type.HORIZONTAL_UPWARD_FACING -> {
+                    val heightAboveFloor = cy - floorY
+                    if (heightAboveFloor < 0.22f) {
+                        // True floor segment
+                        val appearance = if (camBitmap != null && existingFloorTextures[id] == null) {
+                            samplePlaneAppearance(frame, camBitmap, cx, cy, cz, texturesDir, "floor_$id")
+                        } else null
+
+                        floors += CapturedPlaneSegment(
+                            id = id,
+                            kind = SurfaceKind.FLOOR,
+                            centerX = round2(cx),
+                            centerY = round2(cy),
+                            centerZ = round2(cz),
+                            normalX = yAxis[0],
+                            normalY = yAxis[1],
+                            normalZ = yAxis[2],
+                            widthMeters = round2(extX),
+                            heightMeters = round2(extZ),
+                            rotationYDegrees = round2(Math.toDegrees(atan2(zAxis[0].toDouble(), zAxis[2].toDouble())).toFloat()),
+                            polygonXZ = polygon,
+                            dominantColorHex = appearance?.dominantColorHex,
+                            roughness = appearance?.roughness ?: 0.72f,
+                            texturePath = appearance?.texturePath ?: existingFloorTextures[id],
+                            lightIntensity = lightIntensity,
+                            roomName = activeRoom,
+                        )
+                    } else if (heightAboveFloor in 0.25f..1.65f && extX * extZ >= 0.14f) {
+                        // REAL elevated physical surface (table, bed, desk, sofa seat, counter)
+                        val appearance = if (camBitmap != null && existingObjTextures[id] == null) {
+                            samplePlaneAppearance(frame, camBitmap, cx, cy, cz, texturesDir, "obj_$id")
+                        } else null
+
+                        val inferredCat = inferCategoryFromDimensions(extX, extZ, heightAboveFloor)
+                        val rotY = round2(Math.toDegrees(atan2(zAxis[0].toDouble(), zAxis[2].toDouble())).toFloat())
+                        planeObjects += ScannedObject3D(
+                            id = "geo_$id",
+                            category = inferredCat,
+                            displayName = inferredCat.displayNamePt,
+                            confidence = 0.78f,
+                            x = round2(cx),
+                            y = round2(floorY),
+                            z = round2(cz),
+                            rotationYDegrees = rotY,
+                            widthMeters = round2(extX.coerceIn(0.25f, 3.60f)),
+                            depthMeters = round2(extZ.coerceIn(0.25f, 2.80f)),
+                            heightMeters = round2(heightAboveFloor.coerceIn(0.28f, 1.95f)),
+                            roomName = activeRoom,
+                            detectionCount = 1,
+                            dominantColorHex = appearance?.dominantColorHex,
+                            secondaryColorHex = appearance?.secondaryColorHex,
+                            roughness = appearance?.roughness ?: 0.65f,
+                            texturePath = appearance?.texturePath ?: existingObjTextures[id],
+                            captureSource = "ARCORE_PLANE+DEPTH",
+                        )
+                    }
+                }
+
+                Plane.Type.VERTICAL -> {
+                    val rotY = round2(Math.toDegrees(atan2(yAxis[0].toDouble(), yAxis[2].toDouble())).toFloat())
+                    if (extX >= 0.35f && extZ >= 0.45f) {
+                        val appearance = if (camBitmap != null && existingWallTextures[id] == null) {
+                            samplePlaneAppearance(frame, camBitmap, cx, cy, cz, texturesDir, "wall_$id")
+                        } else null
+
+                        walls += CapturedPlaneSegment(
+                            id = id,
+                            kind = SurfaceKind.WALL,
+                            centerX = round2(cx),
+                            centerY = round2(cy),
+                            centerZ = round2(cz),
+                            normalX = yAxis[0],
+                            normalY = yAxis[1],
+                            normalZ = yAxis[2],
+                            widthMeters = round2(extX),
+                            heightMeters = round2(extZ.coerceIn(0.6f, 3.4f)),
+                            rotationYDegrees = rotY,
+                            polygonXZ = polygon,
+                            dominantColorHex = appearance?.dominantColorHex,
+                            roughness = appearance?.roughness ?: 0.78f,
+                            texturePath = appearance?.texturePath ?: existingWallTextures[id],
+                            lightIntensity = lightIntensity,
+                            roomName = activeRoom,
+                        )
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+
+        // Sample ARCore PointCloud with real confidence filter (> 0.55f)
+        val cloudSamples = mutableListOf<Point3D>()
+        runCatching {
+            frame.acquirePointCloud().use { cloud ->
+                val buf = cloud.points
+                val totalPoints = buf.remaining() / 4
+                val stride = max(1, totalPoints / 60)
+                var i = 0
+                while (i < totalPoints) {
+                    val x = buf.get(i * 4)
+                    val y = buf.get(i * 4 + 1)
+                    val z = buf.get(i * 4 + 2)
+                    val conf = buf.get(i * 4 + 3)
+                    if (conf >= 0.55f) {
+                        val hex = if (camBitmap != null) {
+                            val uv = SurfaceTextureExtractor.projectWorldPointToImage(
+                                frame, x, y, z, camBitmap.width, camBitmap.height,
+                            )
+                            if (uv != null) {
+                                val px = camBitmap.getPixel(uv[0].toInt(), uv[1].toInt())
+                                com.example.model.SpatialCatalog.toColorHex(
+                                    android.graphics.Color.red(px),
+                                    android.graphics.Color.green(px),
+                                    android.graphics.Color.blue(px),
+                                )
+                            } else null
+                        } else null
+                        cloudSamples += Point3D(round2(x), round2(y), round2(z), hex)
+                    }
+                    i += stride
+                }
+            }
+        }
+
+        // Probe ARCore Depth API availability cleanly (no crash if unsupported)
+        val hasDepth = runCatching {
+            frame.acquireDepthImage16Bits().use { depthImg ->
+                depthImg.width > 0 && depthImg.height > 0
+            }
+        }.getOrDefault(false)
+
+        return RealFrameSnapshot(
+            floors = floors,
+            walls = walls,
+            planeObjects = planeObjects,
+            pointCloudSamples = cloudSamples,
+            ambientLight = ambient,
+            usedDepthApi = hasDepth,
+            trackingFloorY = floorY,
+        )
+    }
+
+    /**
+     * Projects a 2D MediaPipe bounding box into real 3D coordinates (meters) cross-referencing
+     * ARCore Depth API + hitTest + imageIntrinsics + real camera texture extraction.
      */
     fun estimateObject3DFromFrame(
         detection: FrameDetection2D,
         frame: Frame,
         activeRoom: String,
+        floorY: Float,
+        texturesDir: File?,
     ): ScannedObject3D? {
         return runCatching {
             val imgDims = frame.camera.imageIntrinsics.imageDimensions
@@ -199,11 +443,10 @@ class Object3DTracker(
 
             val centerPos = hitTestBestPoint(frame, cx, cy) ?: return null
             val camPos = frame.camera.pose.translation
-            val depthMeters = sqrt(
-                (centerPos[0] - camPos[0]).let { it * it } +
-                    (centerPos[1] - camPos[1]).let { it * it } +
-                    (centerPos[2] - camPos[2]).let { it * it },
-            ).coerceIn(0.6f, 8.0f)
+
+            val apiDepth = sampleDepthMetersAt(frame, cx / viewW, cy / viewH)
+            val hitDist = distance3D(centerPos, camPos)
+            val depthMeters = (apiDepth ?: hitDist).coerceIn(0.45f, 8.0f)
 
             val focalLength = frame.camera.imageIntrinsics.focalLength
             val fx = focalLength.getOrElse(0) { viewW.toFloat() * 0.8f }.coerceAtLeast(100f)
@@ -227,34 +470,207 @@ class Object3DTracker(
             }
 
             val cat = detection.category
-            val width = roundTo2(rawWidth.coerceIn(cat.minWidth, cat.maxWidth))
-            val height = roundTo2(rawHeight.coerceIn(cat.minHeight, cat.maxHeight))
-            val depth = roundTo2(
-                (cat.defaultDepth * (width / cat.defaultWidth)).coerceIn(cat.defaultDepth * 0.7f, cat.defaultDepth * 1.4f),
+            val width = round2(rawWidth.coerceIn(cat.minWidth, cat.maxWidth))
+            val height = round2(rawHeight.coerceIn(cat.minHeight, cat.maxHeight))
+            val depth = round2(
+                (cat.defaultDepth * (width / cat.defaultWidth)).coerceIn(cat.defaultDepth * 0.65f, cat.defaultDepth * 1.45f),
             )
 
+            val id = UUID.randomUUID().toString()
+            val camBitmap = lastCameraBitmap
+            val appearance = if (camBitmap != null) {
+                val bmpBox = RectF(
+                    box.left * (camBitmap.width.toFloat() / detection.imageWidth.coerceAtLeast(1)),
+                    box.top * (camBitmap.height.toFloat() / detection.imageHeight.coerceAtLeast(1)),
+                    box.right * (camBitmap.width.toFloat() / detection.imageWidth.coerceAtLeast(1)),
+                    box.bottom * (camBitmap.height.toFloat() / detection.imageHeight.coerceAtLeast(1)),
+                )
+                SurfaceTextureExtractor.extractAppearanceFromBox(camBitmap, bmpBox, texturesDir, "mp_$id")
+            } else null
+
+            val src = if (apiDepth != null) "MEDIAPIPE+DEPTH" else "MEDIAPIPE+ARCORE"
+
             ScannedObject3D(
-                id = UUID.randomUUID().toString(),
+                id = id,
                 category = cat,
                 displayName = cat.displayNamePt,
                 confidence = detection.confidence,
-                x = roundTo2(centerPos[0]),
-                y = roundTo2(centerPos[1]),
-                z = roundTo2(centerPos[2]),
+                x = round2(centerPos[0]),
+                y = round2(min(centerPos[1], floorY + 0.05f)),
+                z = round2(centerPos[2]),
                 rotationYDegrees = 0f,
                 widthMeters = width,
                 depthMeters = depth,
                 heightMeters = height,
                 roomName = activeRoom,
                 detectionCount = 1,
+                dominantColorHex = appearance?.dominantColorHex,
+                secondaryColorHex = appearance?.secondaryColorHex,
+                roughness = appearance?.roughness ?: 0.65f,
+                texturePath = appearance?.texturePath,
+                captureSource = src,
             )
         }.getOrNull()
     }
 
+    /**
+     * Allows user to tap directly on a real object in the live AR camera feed to capture its
+     * true 3D pose, ARCore plane/depth bounds, and cropped camera texture patch.
+     */
+    fun captureObjectAtTap(
+        frame: Frame,
+        screenX: Float,
+        screenY: Float,
+        viewWidth: Float,
+        viewHeight: Float,
+        activeRoom: String,
+        floorY: Float,
+        texturesDir: File?,
+    ): ScannedObject3D? = runCatching {
+        val hits = frame.hitTest(screenX, screenY)
+        val best = hits.firstOrNull { hit ->
+            val t = hit.trackable
+            (t is Plane && t.isPoseInPolygon(hit.hitPose)) ||
+                (t is Point && t.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL)
+        } ?: hits.firstOrNull() ?: return null
+
+        val pos = best.hitPose.translation
+        val plane = best.trackable as? Plane
+        val heightAboveFloor = (pos[1] - floorY).coerceIn(0.25f, 2.2f)
+
+        val width: Float
+        val depth: Float
+        val rotY: Float
+        if (plane != null) {
+            width = plane.extentX.coerceIn(0.30f, 3.20f)
+            depth = plane.extentZ.coerceIn(0.25f, 2.60f)
+            val zAxis = FloatArray(3)
+            plane.centerPose.getTransformedAxis(2, 1f, zAxis, 0)
+            rotY = round2(Math.toDegrees(atan2(zAxis[0].toDouble(), zAxis[2].toDouble())).toFloat())
+        } else {
+            val apiDepth = sampleDepthMetersAt(frame, screenX / viewWidth.coerceAtLeast(1f), screenY / viewHeight.coerceAtLeast(1f))
+                ?: distance3D(pos, frame.camera.pose.translation)
+            val approx = (apiDepth * 0.38f).coerceIn(0.35f, 1.40f)
+            width = approx
+            depth = approx * 0.85f
+            rotY = 0f
+        }
+
+        val id = UUID.randomUUID().toString()
+        val camBitmap = lastCameraBitmap
+        val appearance = if (camBitmap != null) {
+            val uv = SurfaceTextureExtractor.projectWorldPointToImage(
+                frame, pos[0], pos[1], pos[2], camBitmap.width, camBitmap.height,
+            )
+            if (uv != null) {
+                SurfaceTextureExtractor.extractAppearanceAtCenter(
+                    camBitmap, uv[0], uv[1], patchHalfPx = camBitmap.width * 0.10f, texturesDir, "tap_$id",
+                )
+            } else {
+                val u = (screenX / viewWidth.coerceAtLeast(1f)) * camBitmap.width
+                val v = (screenY / viewHeight.coerceAtLeast(1f)) * camBitmap.height
+                SurfaceTextureExtractor.extractAppearanceAtCenter(
+                    camBitmap, u, v, patchHalfPx = camBitmap.width * 0.10f, texturesDir, "tap_$id",
+                )
+            }
+        } else null
+
+        val cat = inferCategoryFromDimensions(width, depth, heightAboveFloor)
+        ScannedObject3D(
+            id = id,
+            category = cat,
+            displayName = cat.displayNamePt,
+            confidence = 0.90f,
+            x = round2(pos[0]),
+            y = round2(floorY),
+            z = round2(pos[2]),
+            rotationYDegrees = rotY,
+            widthMeters = round2(width),
+            depthMeters = round2(depth),
+            heightMeters = round2(heightAboveFloor),
+            roomName = activeRoom,
+            detectionCount = 1,
+            dominantColorHex = appearance?.dominantColorHex,
+            secondaryColorHex = appearance?.secondaryColorHex,
+            roughness = appearance?.roughness ?: 0.65f,
+            texturePath = appearance?.texturePath,
+            captureSource = "TOQUE_AR",
+        )
+    }.getOrNull()
+
     fun release() {
         runCatching { objectDetector?.close() }
         objectDetector = null
+        lastCameraBitmap?.recycle()
+        lastCameraBitmap = null
         isProcessing.set(false)
+    }
+
+    private fun samplePlaneAppearance(
+        frame: Frame,
+        camBitmap: Bitmap,
+        wx: Float,
+        wy: Float,
+        wz: Float,
+        texturesDir: File?,
+        key: String,
+    ): SurfaceAppearance? {
+        val uv = SurfaceTextureExtractor.projectWorldPointToImage(
+            frame, wx, wy, wz, camBitmap.width, camBitmap.height,
+        ) ?: return null
+        val patchHalf = min(camBitmap.width, camBitmap.height) * 0.12f
+        return SurfaceTextureExtractor.extractAppearanceAtCenter(
+            bitmap = camBitmap,
+            centerU = uv[0],
+            centerV = uv[1],
+            patchHalfPx = patchHalf,
+            texturesDir = texturesDir,
+            fileKey = key,
+        )
+    }
+
+    private fun sampleDepthMetersAt(frame: Frame, normU: Float, normV: Float): Float? = runCatching {
+        frame.acquireDepthImage16Bits().use { depthImg ->
+            val plane = depthImg.planes[0]
+            val u = (normU * depthImg.width).roundToInt().coerceIn(0, depthImg.width - 1)
+            val v = (normV * depthImg.height).roundToInt().coerceIn(0, depthImg.height - 1)
+            val byteIndex = v * plane.rowStride + u * plane.pixelStride
+            val buf = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            if (byteIndex + 1 >= buf.limit()) return null
+            val mm = buf.getShort(byteIndex).toInt() and 0xFFFF
+            if (mm <= 200 || mm > 12000) null else mm / 1000f
+        }
+    }.getOrNull()
+
+    private fun extractWorldPolygonXZ(plane: Plane): List<Point2D> = runCatching {
+        val pose = plane.centerPose
+        val poly = plane.polygon
+        val count = poly.limit() / 2
+        val pts = mutableListOf<Point2D>()
+        for (i in 0 until count) {
+            val lx = poly.get(i * 2)
+            val lz = poly.get(i * 2 + 1)
+            val w = pose.transformPoint(floatArrayOf(lx, 0f, lz))
+            pts += Point2D(round2(w[0]), round2(w[2]))
+        }
+        pts
+    }.getOrDefault(emptyList())
+
+    private fun inferCategoryFromDimensions(width: Float, depth: Float, height: Float): ObjectCategory {
+        val maxSide = max(width, depth)
+        val minSide = min(width, depth)
+        val area = width * depth
+        return when {
+            height in 0.35f..0.72f && maxSide >= 1.65f && minSide >= 1.15f -> ObjectCategory.BED
+            height in 0.35f..0.60f && maxSide >= 1.20f && minSide in 0.55f..1.10f -> ObjectCategory.SOFA
+            height in 0.65f..0.90f && area >= 0.70f -> ObjectCategory.DINING_TABLE
+            height in 0.65f..0.90f && maxSide >= 0.90f && minSide in 0.42f..0.75f -> ObjectCategory.DESK
+            height in 0.38f..0.62f && maxSide <= 0.75f -> ObjectCategory.CHAIR
+            height >= 1.40f && maxSide <= 1.05f -> ObjectCategory.REFRIGERATOR
+            height >= 1.40f -> ObjectCategory.WARDROBE
+            height in 0.75f..1.25f && area >= 0.30f -> ObjectCategory.COUNTER
+            else -> ObjectCategory.UNKNOWN
+        }
     }
 
     private fun hitTestBestPoint(frame: Frame, screenX: Float, screenY: Float): FloatArray? {
@@ -274,39 +690,18 @@ class Object3DTracker(
         return sqrt(dx * dx + dy * dy + dz * dz)
     }
 
-    private fun yuvToBitmap(image: Image): Bitmap? {
-        if (image.format != ImageFormat.YUV_420_888) return null
-        val yBuf = image.planes[0].buffer
-        val uBuf = image.planes[1].buffer
-        val vBuf = image.planes[2].buffer
-
-        val ySize = yBuf.remaining()
-        val uSize = uBuf.remaining()
-        val vSize = vBuf.remaining()
-
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        yBuf.get(nv21, 0, ySize)
-        vBuf.get(nv21, ySize, vSize)
-        uBuf.get(nv21, ySize + vSize, uSize)
-
-        val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
-        val out = ByteArrayOutputStream()
-        yuv.compressToJpeg(Rect(0, 0, image.width, image.height), 75, out)
-        val bytes = out.toByteArray()
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-    }
-
     companion object {
         const val MODEL_ASSET_NAME = "efficientdet_lite0.tflite"
-        const val SCORE_THRESHOLD = 0.55f
-        const val MAX_RESULTS = 6
+        const val SCORE_THRESHOLD = 0.50f
+        const val MAX_RESULTS = 8
         const val INFERENCE_INTERVAL_MS = 320L
-        const val SPATIAL_NMS_RADIUS_METERS = 0.85f
+        const val SURFACE_SAMPLE_INTERVAL_MS = 480L
+        const val SPATIAL_NMS_RADIUS_METERS = 0.68f
 
         /**
          * 3D Spatial Non-Maximum Suppression (NMS):
-         * If an object of the same category already exists within 0.85m in (x, z),
-         * fuse via weighted average of coordinates & dimensions and increment detectionCount.
+         * Fuses duplicate detections by weighted average and prefers MediaPipe labels + real
+         * textures over geometric-only detections when both occupy the same 3D space.
          */
         fun mergeWithSpatialNms(
             existing: List<ScannedObject3D>,
@@ -314,30 +709,42 @@ class Object3DTracker(
             radiusMeters: Float = SPATIAL_NMS_RADIUS_METERS,
         ): List<ScannedObject3D> {
             val matchIndex = existing.indexOfFirst { item ->
-                item.category == candidate.category &&
-                    hypot((item.x - candidate.x).toDouble(), (item.z - candidate.z).toDouble()) < radiusMeters
+                val dist = hypot((item.x - candidate.x).toDouble(), (item.z - candidate.z).toDouble())
+                (item.category == candidate.category && dist < radiusMeters) ||
+                    (item.captureSource != candidate.captureSource && dist < 0.48)
             }
             if (matchIndex < 0) return existing + candidate
 
             val current = existing[matchIndex]
             val prevW = current.detectionCount.toFloat()
-            val newW = 1f
-            val totalW = prevW + newW
+            val totalW = prevW + 1f
+
+            // Prefer MediaPipe semantic category or USER_TAP label over generic geometric label
+            val preferCandidateCat = (candidate.captureSource.startsWith("MEDIAPIPE") && !current.captureSource.startsWith("MEDIAPIPE")) ||
+                (candidate.captureSource == "TOQUE_AR" && current.captureSource == "ARCORE_PLANE+DEPTH") ||
+                candidate.confidence > current.confidence + 0.08f
 
             val fused = current.copy(
-                confidence = ((current.confidence * prevW) + (candidate.confidence * newW)) / totalW,
-                x = roundTo2(((current.x * prevW) + (candidate.x * newW)) / totalW),
-                y = roundTo2(((current.y * prevW) + (candidate.y * newW)) / totalW),
-                z = roundTo2(((current.z * prevW) + (candidate.z * newW)) / totalW),
-                widthMeters = roundTo2(((current.widthMeters * prevW) + (candidate.widthMeters * newW)) / totalW),
-                depthMeters = roundTo2(((current.depthMeters * prevW) + (candidate.depthMeters * newW)) / totalW),
-                heightMeters = roundTo2(((current.heightMeters * prevW) + (candidate.heightMeters * newW)) / totalW),
+                category = if (preferCandidateCat) candidate.category else current.category,
+                displayName = if (preferCandidateCat) candidate.displayName else current.displayName,
+                confidence = maxOf(current.confidence, ((current.confidence * prevW) + candidate.confidence) / totalW),
+                x = round2(((current.x * prevW) + candidate.x) / totalW),
+                y = round2(((current.y * prevW) + candidate.y) / totalW),
+                z = round2(((current.z * prevW) + candidate.z) / totalW),
+                widthMeters = round2(((current.widthMeters * prevW) + candidate.widthMeters) / totalW),
+                depthMeters = round2(((current.depthMeters * prevW) + candidate.depthMeters) / totalW),
+                heightMeters = round2(((current.heightMeters * prevW) + candidate.heightMeters) / totalW),
                 detectionCount = current.detectionCount + 1,
+                dominantColorHex = candidate.dominantColorHex ?: current.dominantColorHex,
+                secondaryColorHex = candidate.secondaryColorHex ?: current.secondaryColorHex,
+                roughness = if (candidate.dominantColorHex != null) candidate.roughness else current.roughness,
+                texturePath = candidate.texturePath ?: current.texturePath,
+                captureSource = if (preferCandidateCat) candidate.captureSource else current.captureSource,
             )
 
             return existing.toMutableList().apply { set(matchIndex, fused) }
         }
 
-        private fun roundTo2(value: Float): Float = (value * 100f).roundToInt() / 100f
+        private fun round2(value: Float): Float = (value * 100f).roundToInt() / 100f
     }
 }

@@ -1,8 +1,10 @@
 package com.example.ui
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -34,6 +36,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,12 +44,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -63,8 +69,10 @@ import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.theme.SurfaceWhite
+import com.google.android.filament.Texture
 import io.github.sceneview.Scene
 import io.github.sceneview.math.Position
+import io.github.sceneview.math.Rotation
 import io.github.sceneview.math.Size as SvSize
 import io.github.sceneview.node.CubeNode
 import io.github.sceneview.node.SphereNode
@@ -74,6 +82,7 @@ import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMaterialLoader
 import io.github.sceneview.rememberNodes
 import io.github.sceneview.rememberOnGestureListener
+import java.io.File
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -93,7 +102,12 @@ fun HouseModel3DView(
     onExportObject: (ScannedObject3D) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var useFilament by remember { mutableStateOf(false) } // Default clean light isometric orbit works everywhere smoothly, toggle to Filament 3D anytime
+    val hasRealTextures = remember(project) {
+        project.objects.any { !it.texturePath.isNullOrBlank() } ||
+            project.walls.any { !it.texturePath.isNullOrBlank() } ||
+            project.floorPlanes.any { !it.texturePath.isNullOrBlank() }
+    }
+    var useFilament by remember(hasRealTextures) { mutableStateOf(hasRealTextures) }
     val selectedObj = project.objects.firstOrNull { it.id == selectedObjectId }
 
     Box(
@@ -103,7 +117,7 @@ fun HouseModel3DView(
             .testTag("house_model_3d_view"),
     ) {
         if (useFilament) {
-            FilamentLightHouseScene(
+            FilamentTexturedHouseScene(
                 project = project,
                 showHeatmap = showHeatmap,
                 selectedObjectId = selectedObjectId,
@@ -120,7 +134,6 @@ fun HouseModel3DView(
             )
         }
 
-        // Minimal renderer toggle pill
         Surface(
             onClick = { useFilament = !useFilament },
             color = SurfaceWhite,
@@ -143,7 +156,7 @@ fun HouseModel3DView(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (useFilament) "Filament" else "Isométrico",
+                    text = if (useFilament) "Textura 3D" else "Isométrico",
                     style = MonoMetricSmall,
                     color = InkPrimary,
                 )
@@ -160,7 +173,7 @@ fun HouseModel3DView(
                     .padding(14.dp),
             ) {
                 Text(
-                    text = "Arraste p/ girar · Toque em um móvel p/ exportar",
+                    text = "Arraste p/ girar · Toque em um objeto p/ inspecionar e exportar",
                     style = MonoMetricSmall,
                     color = InkSecondary,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -176,6 +189,12 @@ fun HouseModel3DView(
                 .padding(14.dp),
         ) {
             selectedObj?.let { obj ->
+                val texBitmap = remember(obj.texturePath) {
+                    obj.texturePath?.let { p ->
+                        val f = File(p)
+                        if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull() else null
+                    }
+                }
                 Surface(
                     color = SurfaceWhite,
                     shape = RoundedCornerShape(18.dp),
@@ -192,24 +211,48 @@ fun HouseModel3DView(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column {
-                                Text(
-                                    text = obj.displayName,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = InkPrimary,
-                                )
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "%s · %.2f × %.2f × %.2f m",
-                                        obj.roomName,
-                                        obj.widthMeters,
-                                        obj.depthMeters,
-                                        obj.heightMeters,
-                                    ),
-                                    style = MonoMetricSmall,
-                                    color = AccentBlue,
-                                )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (texBitmap != null) {
+                                    Image(
+                                        bitmap = texBitmap,
+                                        contentDescription = "Textura real capturada",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(SpatialCatalog.parseColorHex(obj.dominantColorHex, InkSecondary)),
+                                    )
+                                }
+                                Column {
+                                    Text(
+                                        text = obj.displayName,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = InkPrimary,
+                                    )
+                                    Text(
+                                        text = String.format(
+                                            Locale.US,
+                                            "%s · %.2f×%.2f×%.2fm · %s",
+                                            obj.roomName,
+                                            obj.widthMeters,
+                                            obj.depthMeters,
+                                            obj.heightMeters,
+                                            obj.captureSource,
+                                        ),
+                                        style = MonoMetricSmall,
+                                        color = AccentBlue,
+                                    )
+                                }
                             }
                             Row {
                                 IconButton(onClick = { onHideObject(obj.id) }) {
@@ -240,7 +283,7 @@ fun HouseModel3DView(
                             ) {
                                 Icon(Icons.Filled.Download, null, tint = InkPrimary, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text(".OBJ", color = InkPrimary)
+                                Text(".OBJ+.MTL", color = InkPrimary)
                             }
                         }
                     }
@@ -251,7 +294,7 @@ fun HouseModel3DView(
 }
 
 @Composable
-private fun FilamentLightHouseScene(
+private fun FilamentTexturedHouseScene(
     project: FullScanProject,
     showHeatmap: Boolean,
     selectedObjectId: String?,
@@ -260,16 +303,29 @@ private fun FilamentLightHouseScene(
 ) {
     val engine = rememberEngine()
     val materialLoader = rememberMaterialLoader(engine)
+    val createdTextures = remember { mutableListOf<Texture>() }
 
-    val (cx, cz, span) = remember(project) {
+    DisposableEffect(Unit) {
+        onDispose {
+            createdTextures.forEach { tex -> runCatching { engine.destroyTexture(tex) } }
+            createdTextures.clear()
+        }
+    }
+
+    val (cx, cz, span, floorY) = remember(project) {
         if (project.rooms.isEmpty()) {
-            Triple(0f, 0f, 6f)
+            listOf(0f, 0f, 6f, 0f)
         } else {
             val minX = project.rooms.minOf { it.originX }
             val maxX = project.rooms.maxOf { it.originX + it.widthMeters }
             val minZ = project.rooms.minOf { it.originZ }
             val maxZ = project.rooms.maxOf { it.originZ + it.lengthMeters }
-            Triple((minX + maxX) / 2f, (minZ + maxZ) / 2f, max(maxX - minX, maxZ - minZ).coerceAtLeast(4f))
+            listOf(
+                (minX + maxX) / 2f,
+                (minZ + maxZ) / 2f,
+                max(maxX - minX, maxZ - minZ).coerceAtLeast(3.5f),
+                project.rooms.minOf { it.floorY },
+            )
         }
     }
 
@@ -287,31 +343,88 @@ private fun FilamentLightHouseScene(
 
     remember(project, showHeatmap, selectedObjectId, hiddenObjectIds) {
         nodes.clear()
-        val wallH = 2.35f
-        val wallT = 0.11f
-        val floorT = 0.08f
-        val wallMat = materialLoader.createColorInstance(
-            color = Color(0xFFCBD5E1).copy(alpha = 0.55f),
-            metallic = 0.02f,
-            roughness = 0.6f,
-        )
+        createdTextures.forEach { tex -> runCatching { engine.destroyTexture(tex) } }
+        createdTextures.clear()
 
+        val floorT = 0.06f
+
+        // 1. Real room floors with captured floor JPEG texture / dominant RGB
         project.rooms.forEach { room ->
             val rx = (room.originX + room.widthMeters / 2f) - cx
             val rz = (room.originZ + room.lengthMeters / 2f) - cz
-            val floorColor = if (showHeatmap) {
-                SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.65f)
+            val rssi = room.avgRssiDbm
+            val floorMat = if (showHeatmap && rssi != null) {
+                materialLoader.createColorInstance(
+                    color = SpatialCatalog.signalColor(rssi).copy(alpha = 0.70f),
+                    metallic = 0f,
+                    roughness = 0.85f,
+                )
             } else {
-                Color(0xFFF1F5F9)
+                FurnitureMeshFactory.createRealTextureMaterial(
+                    engine = engine,
+                    materialLoader = materialLoader,
+                    texturePath = room.floorTexturePath,
+                    fallbackColor = SpatialCatalog.parseColorHex(room.floorColorHex, Color(0xFFE5E9EE)),
+                    metallic = 0.02f,
+                    roughness = 0.78f,
+                    createdTextures = createdTextures,
+                )
             }
-            val floorMat = materialLoader.createColorInstance(floorColor, metallic = 0.0f, roughness = 0.85f)
-            nodes.add(CubeNode(engine, SvSize(room.widthMeters, floorT, room.lengthMeters), Position(rx, -floorT / 2f, rz), materialInstance = floorMat))
-            nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz - room.lengthMeters / 2f), materialInstance = wallMat))
-            nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz + room.lengthMeters / 2f), materialInstance = wallMat))
-            nodes.add(CubeNode(engine, SvSize(wallT, wallH, room.lengthMeters), Position(rx - room.widthMeters / 2f, wallH / 2f, rz), materialInstance = wallMat))
-            nodes.add(CubeNode(engine, SvSize(wallT, wallH, room.lengthMeters), Position(rx + room.widthMeters / 2f, wallH / 2f, rz), materialInstance = wallMat))
+            nodes.add(
+                CubeNode(
+                    engine = engine,
+                    size = SvSize(room.widthMeters, floorT, room.lengthMeters),
+                    center = Position(rx, -floorT / 2f, rz),
+                    materialInstance = floorMat,
+                ),
+            )
         }
 
+        // 2. Real captured vertical ARCore walls with their actual camera JPEG textures
+        if (project.walls.isNotEmpty()) {
+            project.walls.forEach { wall ->
+                val mat = FurnitureMeshFactory.createRealTextureMaterial(
+                    engine = engine,
+                    materialLoader = materialLoader,
+                    texturePath = wall.texturePath,
+                    fallbackColor = SpatialCatalog.parseColorHex(wall.dominantColorHex, Color(0xFFCBD5E1)),
+                    metallic = 0.02f,
+                    roughness = wall.roughness,
+                    createdTextures = createdTextures,
+                )
+                val wallNode = CubeNode(
+                    engine = engine,
+                    size = SvSize(wall.widthMeters, wall.heightMeters, 0.09f),
+                    materialInstance = mat,
+                ).apply {
+                    position = Position(wall.centerX - cx, wall.centerY - floorY, wall.centerZ - cz)
+                    rotation = Rotation(0f, wall.rotationYDegrees, 0f)
+                }
+                nodes.add(wallNode)
+            }
+        } else {
+            val wallT = 0.09f
+            project.rooms.forEach { room ->
+                val rx = (room.originX + room.widthMeters / 2f) - cx
+                val rz = (room.originZ + room.lengthMeters / 2f) - cz
+                val wallH = room.ceilingHeightMeters
+                val mat = FurnitureMeshFactory.createRealTextureMaterial(
+                    engine = engine,
+                    materialLoader = materialLoader,
+                    texturePath = room.wallTexturePath,
+                    fallbackColor = SpatialCatalog.parseColorHex(room.wallColorHex, Color(0xFFCBD5E1)).copy(alpha = 0.55f),
+                    metallic = 0.02f,
+                    roughness = 0.78f,
+                    createdTextures = createdTextures,
+                )
+                nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz - room.lengthMeters / 2f), materialInstance = mat))
+                nodes.add(CubeNode(engine, SvSize(room.widthMeters, wallH, wallT), Position(rx, wallH / 2f, rz + room.lengthMeters / 2f), materialInstance = mat))
+                nodes.add(CubeNode(engine, SvSize(wallT, wallH, room.lengthMeters), Position(rx - room.widthMeters / 2f, wallH / 2f, rz), materialInstance = mat))
+                nodes.add(CubeNode(engine, SvSize(wallT, wallH, room.lengthMeters), Position(rx + room.widthMeters / 2f, wallH / 2f, rz), materialInstance = mat))
+            }
+        }
+
+        // 3. Real captured objects textured from camera frames
         project.objects.filter { it.id !in hiddenObjectIds }.forEach { obj ->
             nodes.add(
                 FurnitureMeshFactory.buildNode(
@@ -321,20 +434,35 @@ private fun FilamentLightHouseScene(
                     worldOffsetX = cx,
                     worldOffsetZ = cz,
                     isSelected = obj.id == selectedObjectId,
-                )
+                    createdTextures = createdTextures,
+                ),
             )
         }
 
-        if (showHeatmap) {
+        // 4. Real RGB-colored point cloud dots (sparse accent)
+        project.pointCloudSample.take(120).forEach { pt ->
+            val col = SpatialCatalog.parseColorHex(pt.colorHex, Color(0xFF64748B))
+            nodes.add(
+                SphereNode(
+                    engine = engine,
+                    radius = 0.025f,
+                    center = Position(pt.x - cx, (pt.y - floorY).coerceIn(0f, 3.2f), pt.z - cz),
+                    materialInstance = materialLoader.createColorInstance(col, metallic = 0f, roughness = 0.8f),
+                ),
+            )
+        }
+
+        // 5. Real Wi-Fi markers only when actually captured
+        if (showHeatmap && project.wifiPoints.isNotEmpty()) {
             project.wifiPoints.forEach { pt ->
                 val col = SpatialCatalog.signalColor(pt.rssiDbm)
                 nodes.add(
                     SphereNode(
                         engine = engine,
-                        radius = 0.10f,
-                        center = Position(pt.x - cx, pt.y.coerceIn(0.6f, 1.8f), pt.z - cz),
+                        radius = 0.09f,
+                        center = Position(pt.x - cx, (pt.y - floorY).coerceIn(0.4f, 2.0f), pt.z - cz),
                         materialInstance = materialLoader.createColorInstance(col.copy(alpha = 0.85f), metallic = 0.1f, roughness = 0.3f),
-                    )
+                    ),
                 )
             }
         }
@@ -345,7 +473,7 @@ private fun FilamentLightHouseScene(
         onSingleTapConfirmed = { _, node ->
             val id = node?.name ?: node?.parent?.name
             onSelectObject(if (id != null && project.objects.any { it.id == id }) id else null)
-        }
+        },
     )
 
     Scene(
@@ -421,23 +549,26 @@ private fun LightIsometricHouseView(
                 )
             }
 
-            // Room slabs + clean pale translucent walls
-            val wallH = 1.9f
             project.rooms.forEach { room ->
                 val x0 = room.originX; val x1 = room.originX + room.widthMeters
                 val z0 = room.originZ; val z1 = room.originZ + room.lengthMeters
-                val fc = if (showHeatmap) SpatialCatalog.signalColor(room.avgRssiDbm).copy(alpha = 0.28f) else SurfaceWhite
+                val rssi = room.avgRssiDbm
+                val fc = if (showHeatmap && rssi != null) {
+                    SpatialCatalog.signalColor(rssi).copy(alpha = 0.28f)
+                } else {
+                    SpatialCatalog.parseColorHex(room.floorColorHex, SurfaceWhite)
+                }
                 drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x0, 0f, z1), fc, Color(0xFF94A3B8))
 
-                val wf = Color(0xFFE2E8F0).copy(alpha = 0.36f)
+                val wallCol = SpatialCatalog.parseColorHex(room.wallColorHex, Color(0xFFE2E8F0)).copy(alpha = 0.36f)
                 val ws = Color(0xFF94A3B8).copy(alpha = 0.58f)
-                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wf, ws)
-                drawLightQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wf, ws)
-                drawLightQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wf, ws)
-                drawLightQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wf, ws)
+                val wallH = room.ceilingHeightMeters.coerceAtMost(2.2f)
+                drawLightQuad(proj(x0, 0f, z0), proj(x1, 0f, z0), proj(x1, wallH, z0), proj(x0, wallH, z0), wallCol, ws)
+                drawLightQuad(proj(x0, 0f, z0), proj(x0, 0f, z1), proj(x0, wallH, z1), proj(x0, wallH, z0), wallCol, ws)
+                drawLightQuad(proj(x1, 0f, z0), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x1, wallH, z0), wallCol, ws)
+                drawLightQuad(proj(x0, 0f, z1), proj(x1, 0f, z1), proj(x1, wallH, z1), proj(x0, wallH, z1), wallCol, ws)
             }
 
-            // Composite furniture parts
             project.objects.filter { it.id !in hiddenObjectIds }.forEach { obj ->
                 val selected = obj.id == selectedObjectId
                 projectedCenters[obj.id] = proj(obj.x, obj.heightMeters * 0.5f, obj.z)
@@ -460,7 +591,7 @@ private fun LightIsometricHouseView(
                 }
             }
 
-            if (showHeatmap) {
+            if (showHeatmap && project.wifiPoints.isNotEmpty()) {
                 project.wifiPoints.forEach { pt ->
                     val p = proj(pt.x, pt.y.coerceIn(0.6f, 1.8f), pt.z)
                     val c = SpatialCatalog.signalColor(pt.rssiDbm)

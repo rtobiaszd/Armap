@@ -90,8 +90,10 @@ class MainActivity : ComponentActivity() {
                             when (route) {
                                 ScreenRoute.Home -> {
                                     HomeScreen(
+                                        savedProjects = uiState.savedProjects,
                                         onStartMapping = viewModel::startNewMapping,
-                                        onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                        onOpenProject = viewModel::openSavedProject,
+                                        onDeleteProject = viewModel::deleteSavedProject,
                                     )
                                 }
 
@@ -109,8 +111,10 @@ class MainActivity : ComponentActivity() {
                                         )
                                     } else {
                                         HomeScreen(
+                                            savedProjects = uiState.savedProjects,
                                             onStartMapping = viewModel::startNewMapping,
-                                            onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                            onOpenProject = viewModel::openSavedProject,
+                                            onDeleteProject = viewModel::deleteSavedProject,
                                         )
                                     }
                                 }
@@ -129,8 +133,10 @@ class MainActivity : ComponentActivity() {
                                         )
                                     } else {
                                         HomeScreen(
+                                            savedProjects = uiState.savedProjects,
                                             onStartMapping = viewModel::startNewMapping,
-                                            onViewDemo = viewModel::loadDemoHouseAndOpenViewer,
+                                            onOpenProject = viewModel::openSavedProject,
+                                            onDeleteProject = viewModel::deleteSavedProject,
                                         )
                                     }
                                 }

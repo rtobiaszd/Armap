@@ -11,6 +11,28 @@ import com.example.ui.theme.SignalWeak
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class SurfaceKind {
+    FLOOR,
+    WALL,
+    TABLE_TOP,
+    OBJECT,
+}
+
+@Serializable
+data class Point2D(
+    val x: Float,
+    val z: Float,
+)
+
+@Serializable
+data class Point3D(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val colorHex: String? = null,
+)
+
+@Serializable
 enum class ObjectCategory(
     val displayNamePt: String,
     val defaultWidth: Float,
@@ -21,16 +43,17 @@ enum class ObjectCategory(
     val minHeight: Float,
     val maxHeight: Float,
 ) {
-    SOFA("Sofá", 2.10f, 0.90f, 0.85f, 1.10f, 3.40f, 0.65f, 1.15f),
-    BED("Cama", 1.60f, 2.00f, 0.62f, 0.90f, 2.20f, 0.45f, 1.35f),
-    DINING_TABLE("Mesa de Jantar", 1.50f, 0.85f, 0.76f, 0.90f, 2.80f, 0.68f, 0.92f),
-    CHAIR("Cadeira", 0.54f, 0.54f, 0.86f, 0.40f, 0.85f, 0.65f, 1.15f),
-    TV("TV", 1.25f, 0.22f, 0.74f, 0.65f, 2.10f, 0.42f, 1.25f),
-    REFRIGERATOR("Geladeira", 0.76f, 0.72f, 1.82f, 0.55f, 1.10f, 1.40f, 2.15f),
-    DESK("Escrivaninha", 1.20f, 0.62f, 0.75f, 0.75f, 2.00f, 0.68f, 0.88f),
-    WARDROBE("Guarda-Roupa", 1.60f, 0.58f, 2.10f, 0.80f, 2.80f, 1.60f, 2.50f),
-    PLANT("Planta", 0.45f, 0.45f, 1.12f, 0.25f, 0.95f, 0.35f, 2.00f),
-    UNKNOWN("Objeto", 0.70f, 0.70f, 0.80f, 0.25f, 2.20f, 0.25f, 2.20f);
+    SOFA("Sofá", 2.10f, 0.90f, 0.85f, 0.95f, 3.60f, 0.55f, 1.25f),
+    BED("Cama", 1.60f, 2.00f, 0.62f, 0.80f, 2.40f, 0.40f, 1.40f),
+    DINING_TABLE("Mesa", 1.50f, 0.85f, 0.76f, 0.60f, 3.20f, 0.40f, 1.10f),
+    CHAIR("Cadeira", 0.54f, 0.54f, 0.86f, 0.35f, 0.95f, 0.55f, 1.25f),
+    TV("TV", 1.25f, 0.22f, 0.74f, 0.50f, 2.40f, 0.35f, 1.40f),
+    REFRIGERATOR("Geladeira", 0.76f, 0.72f, 1.82f, 0.50f, 1.20f, 1.30f, 2.20f),
+    DESK("Escrivaninha", 1.20f, 0.62f, 0.75f, 0.65f, 2.20f, 0.60f, 1.05f),
+    WARDROBE("Guarda-Roupa", 1.60f, 0.58f, 2.10f, 0.65f, 3.00f, 1.40f, 2.60f),
+    PLANT("Planta", 0.45f, 0.45f, 1.12f, 0.20f, 1.10f, 0.30f, 2.20f),
+    COUNTER("Bancada / Superfície", 1.10f, 0.65f, 0.88f, 0.35f, 3.50f, 0.30f, 1.50f),
+    UNKNOWN("Objeto Real", 0.65f, 0.65f, 0.75f, 0.20f, 3.00f, 0.20f, 2.50f);
 
     companion object {
         fun fromMediaPipeLabel(rawLabel: String): ObjectCategory = when (rawLabel.lowercase().trim()) {
@@ -46,18 +69,6 @@ enum class ObjectCategory(
             else -> UNKNOWN
         }
 
-        val selectableCategories: List<ObjectCategory> = listOf(
-            SOFA,
-            BED,
-            DINING_TABLE,
-            CHAIR,
-            TV,
-            REFRIGERATOR,
-            DESK,
-            WARDROBE,
-            PLANT,
-        )
-
         val mediaPipeAllowlist: List<String> = listOf(
             "couch",
             "bed",
@@ -69,6 +80,27 @@ enum class ObjectCategory(
         )
     }
 }
+
+@Serializable
+data class CapturedPlaneSegment(
+    val id: String,
+    val kind: SurfaceKind,
+    val centerX: Float,
+    val centerY: Float,
+    val centerZ: Float,
+    val normalX: Float,
+    val normalY: Float,
+    val normalZ: Float,
+    val widthMeters: Float,
+    val heightMeters: Float,
+    val rotationYDegrees: Float,
+    val polygonXZ: List<Point2D> = emptyList(),
+    val dominantColorHex: String? = null,
+    val roughness: Float = 0.72f,
+    val texturePath: String? = null,
+    val lightIntensity: Float = 1.0f,
+    val roomName: String = "Ambiente 1",
+)
 
 @Serializable
 data class ScannedObject3D(
@@ -85,6 +117,11 @@ data class ScannedObject3D(
     val heightMeters: Float,
     val roomName: String,
     val detectionCount: Int = 1,
+    val dominantColorHex: String? = null,
+    val secondaryColorHex: String? = null,
+    val roughness: Float = 0.65f,
+    val texturePath: String? = null,
+    val captureSource: String = "ARCORE",
 )
 
 @Serializable
@@ -105,7 +142,14 @@ data class RoomStructure(
     val widthMeters: Float,
     val lengthMeters: Float,
     val areaSqMeters: Float,
-    val avgRssiDbm: Int,
+    val avgRssiDbm: Int? = null,
+    val ceilingHeightMeters: Float = 2.60f,
+    val floorY: Float = 0f,
+    val floorColorHex: String? = null,
+    val wallColorHex: String? = null,
+    val floorTexturePath: String? = null,
+    val wallTexturePath: String? = null,
+    val polygonXZ: List<Point2D> = emptyList(),
 )
 
 @Serializable
@@ -118,22 +162,48 @@ data class DoorWay(
 
 @Serializable
 data class FullScanProject(
+    val id: String,
+    val name: String,
+    val createdAtMillis: Long,
     val rooms: List<RoomStructure>,
+    val walls: List<CapturedPlaneSegment> = emptyList(),
+    val floorPlanes: List<CapturedPlaneSegment> = emptyList(),
     val doors: List<DoorWay>,
     val objects: List<ScannedObject3D>,
     val wifiPoints: List<WifiPoint>,
+    val pointCloudSample: List<Point3D> = emptyList(),
     val totalAreaSqMeters: Float,
+    val ambientIntensity: Float = 1.0f,
+    val ambientColorHex: String? = null,
+    val usedDepthApi: Boolean = false,
+    val usedMediaPipe: Boolean = false,
+    val usedWifi: Boolean = false,
 )
 
 object SpatialCatalog {
-    val defaultRooms = listOf("Sala", "Cozinha", "Quarto", "Banheiro")
 
-    fun roomTint(roomName: String): Color = when (roomName) {
-        "Sala" -> RoomTintSala
-        "Cozinha" -> RoomTintCozinha
-        "Quarto" -> RoomTintQuarto
-        "Banheiro" -> RoomTintBanheiro
-        else -> RoomTintSala
+    fun parseColorHex(hex: String?, fallback: Color): Color {
+        if (hex.isNullOrBlank()) return fallback
+        return runCatching {
+            Color(android.graphics.Color.parseColor(hex))
+        }.getOrDefault(fallback)
+    }
+
+    fun toColorHex(r: Int, g: Int, b: Int): String =
+        String.format("#%02X%02X%02X", r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
+
+    fun roomTint(room: RoomStructure): Color {
+        val captured = room.floorColorHex
+        if (!captured.isNullOrBlank()) {
+            return parseColorHex(captured, RoomTintSala).copy(alpha = 0.22f)
+        }
+        return when {
+            room.name.startsWith("Sala") -> RoomTintSala
+            room.name.startsWith("Cozinha") -> RoomTintCozinha
+            room.name.startsWith("Quarto") -> RoomTintQuarto
+            room.name.startsWith("Banheiro") -> RoomTintBanheiro
+            else -> RoomTintSala
+        }
     }
 
     fun signalColor(rssiDbm: Int): Color = when {

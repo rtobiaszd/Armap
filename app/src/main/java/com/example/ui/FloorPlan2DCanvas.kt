@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -49,28 +50,23 @@ import com.example.model.ObjectCategory
 import com.example.model.ScannedObject3D
 import com.example.model.SpatialCatalog
 import com.example.ui.theme.AccentBlue
-import com.example.ui.theme.AccentEmerald
-import com.example.ui.theme.BedMattress
-import com.example.ui.theme.BedPillow
 import com.example.ui.theme.BlueprintGrid
-import com.example.ui.theme.CanvasLight
 import com.example.ui.theme.DoorArc
-import com.example.ui.theme.FurnitureFill2D
 import com.example.ui.theme.FurnitureStroke2D
 import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.InkMuted
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MonoMetricSmall
-import com.example.ui.theme.PlantFoliage
-import com.example.ui.theme.SofaCushion
-import com.example.ui.theme.SofaFabric
 import com.example.ui.theme.SpaceGroteskFontFamily
 import com.example.ui.theme.SurfaceWhite
 import com.example.ui.theme.WallOuter
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 @Composable
 fun FloorPlan2DCanvas(
@@ -84,7 +80,7 @@ fun FloorPlan2DCanvas(
     val textMeasurer = rememberTextMeasurer()
 
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        scale = (scale * zoomChange).coerceIn(0.6f, 4.0f)
+        scale = (scale * zoomChange).coerceIn(0.6f, 4.5f)
         panOffset += panChange
     }
 
@@ -96,7 +92,6 @@ fun FloorPlan2DCanvas(
             .testTag("floorplan_2d_canvas"),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            // Subtle architectural drafting paper grid
             val gridStep = 28.dp.toPx() * scale.coerceAtLeast(0.75f)
             val ox = ((panOffset.x % gridStep) + gridStep) % gridStep
             val oy = ((panOffset.y % gridStep) + gridStep) % gridStep
@@ -134,14 +129,28 @@ fun FloorPlan2DCanvas(
                 size.height / 2f + (wz - centerZ) * pxPerMeter + panOffset.y,
             )
 
-            // 1. Clean room fills + optional subtle Wi-Fi heatmap
+            // 1. Real room polygons (or bounds) tinted with the real captured floor RGB
             project.rooms.forEach { room ->
                 val tl = toScreen(room.originX, room.originZ)
                 val sz = Size(room.widthMeters * pxPerMeter, room.lengthMeters * pxPerMeter)
-                drawRect(color = SpatialCatalog.roomTint(room.name), topLeft = tl, size = sz)
+                if (room.polygonXZ.size >= 3) {
+                    val path = Path().apply {
+                        val first = toScreen(room.polygonXZ[0].x, room.polygonXZ[0].z)
+                        moveTo(first.x, first.y)
+                        room.polygonXZ.drop(1).forEach { p ->
+                            val o = toScreen(p.x, p.z)
+                            lineTo(o.x, o.y)
+                        }
+                        close()
+                    }
+                    drawPath(path, SpatialCatalog.roomTint(room))
+                } else {
+                    drawRect(color = SpatialCatalog.roomTint(room), topLeft = tl, size = sz)
+                }
 
-                if (showHeatmap) {
-                    val heat = SpatialCatalog.signalColor(room.avgRssiDbm)
+                val rssi = room.avgRssiDbm
+                if (showHeatmap && rssi != null) {
+                    val heat = SpatialCatalog.signalColor(rssi)
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(heat.copy(alpha = 0.30f), heat.copy(alpha = 0.08f)),
@@ -154,7 +163,15 @@ fun FloorPlan2DCanvas(
                 }
             }
 
-            if (showHeatmap) {
+            // Optional real captured 3D point cloud projection (subtle dots colored from camera RGB)
+            project.pointCloudSample.forEach { pt ->
+                val p = toScreen(pt.x, pt.z)
+                val col = SpatialCatalog.parseColorHex(pt.colorHex, InkMuted).copy(alpha = 0.38f)
+                drawCircle(col, radius = 1.6.dp.toPx(), center = p)
+            }
+
+            // Real Wi-Fi readings heatmap (only drawn if actual Wi-Fi points exist)
+            if (showHeatmap && project.wifiPoints.isNotEmpty()) {
                 project.wifiPoints.forEach { pt ->
                     val c = toScreen(pt.x, pt.z)
                     val col = SpatialCatalog.signalColor(pt.rssiDbm)
@@ -172,7 +189,7 @@ fun FloorPlan2DCanvas(
                 }
             }
 
-            // 2. Furniture silhouettes
+            // 2. Furniture silhouettes tinted with real captured camera RGB
             val objLabelStyle = TextStyle(
                 fontFamily = SpaceGroteskFontFamily,
                 fontSize = 8.5.sp,
@@ -183,25 +200,46 @@ fun FloorPlan2DCanvas(
                 val center = toScreen(obj.x, obj.z)
                 val fw = obj.widthMeters * pxPerMeter
                 val fd = obj.depthMeters * pxPerMeter
-                drawFurniturePlan(obj, center, fw, fd, textMeasurer, objLabelStyle)
+                drawRealFurniturePlan(obj, center, fw, fd, textMeasurer, objLabelStyle)
             }
 
-            // 3. Crisp dark architectural walls
-            val wallThick = (0.13f * pxPerMeter).coerceIn(3.dp.toPx(), 8.dp.toPx())
-            project.rooms.forEach { room ->
-                val tl = toScreen(room.originX, room.originZ)
-                val rw = room.widthMeters * pxPerMeter
-                val rh = room.lengthMeters * pxPerMeter
-                drawRect(WallOuter, tl, Size(rw, rh), style = Stroke(width = wallThick))
+            // 3. Real captured vertical ARCore wall segments (or derived room perimeter)
+            val wallThick = (0.12f * pxPerMeter).coerceIn(3.dp.toPx(), 8.dp.toPx())
+            if (project.walls.isNotEmpty()) {
+                project.walls.forEach { wall ->
+                    val rad = Math.toRadians(wall.rotationYDegrees.toDouble())
+                    val dx = cos(rad).toFloat() * wall.widthMeters / 2f
+                    val dz = sin(rad).toFloat() * wall.widthMeters / 2f
+                    val wallCol = SpatialCatalog.parseColorHex(wall.dominantColorHex, WallOuter)
+                    drawLine(
+                        color = WallOuter,
+                        start = toScreen(wall.centerX - dx, wall.centerZ - dz),
+                        end = toScreen(wall.centerX + dx, wall.centerZ + dz),
+                        strokeWidth = wallThick,
+                    )
+                    drawLine(
+                        color = wallCol.copy(alpha = 0.85f),
+                        start = toScreen(wall.centerX - dx, wall.centerZ - dz),
+                        end = toScreen(wall.centerX + dx, wall.centerZ + dz),
+                        strokeWidth = wallThick * 0.45f,
+                    )
+                }
+            } else {
+                project.rooms.forEach { room ->
+                    val tl = toScreen(room.originX, room.originZ)
+                    val rw = room.widthMeters * pxPerMeter
+                    val rh = room.lengthMeters * pxPerMeter
+                    drawRect(WallOuter, tl, Size(rw, rh), style = Stroke(width = wallThick))
+                }
             }
 
-            // 4. Door cutouts with light cerulean swing arc
+            // 4. Door cutouts across real room transitions
             val doorW = (0.80f * pxPerMeter).coerceAtLeast(16.dp.toPx())
             project.doors.forEach { door ->
                 drawMinimalDoor(door, toScreen(door.x, door.z), doorW, wallThick)
             }
 
-            // 5. Minimalist room labels & exterior dimension lines
+            // 5. Room labels & exterior dimension lines
             val titleStyle = TextStyle(
                 fontFamily = SpaceGroteskFontFamily,
                 fontSize = 11.5.sp,
@@ -229,12 +267,13 @@ fun FloorPlan2DCanvas(
                 val cy = tl.y + rh / 2f
 
                 val nameLayout = textMeasurer.measure(room.name, style = titleStyle)
-                val infoText = if (showHeatmap) {
-                    String.format(Locale.US, "%.1fm² · %ddBm", room.areaSqMeters, room.avgRssiDbm)
+                val rssi = room.avgRssiDbm
+                val infoText = if (showHeatmap && rssi != null) {
+                    String.format(Locale.US, "%.1fm² · %ddBm", room.areaSqMeters, rssi)
                 } else {
                     String.format(Locale.US, "%.1f m²", room.areaSqMeters)
                 }
-                val infoColor = if (showHeatmap) SpatialCatalog.signalColor(room.avgRssiDbm) else InkSecondary
+                val infoColor = if (showHeatmap && rssi != null) SpatialCatalog.signalColor(rssi) else InkSecondary
                 val infoLayout = textMeasurer.measure(infoText, style = areaStyle.copy(color = infoColor))
 
                 val pillW = max(nameLayout.size.width, infoLayout.size.width) + 12.dp.toPx()
@@ -277,7 +316,6 @@ fun FloorPlan2DCanvas(
             drawText(scaleTxt, topLeft = Offset(barX + barLen / 2f - scaleTxt.size.width / 2f, barY - 17.dp.toPx()))
         }
 
-        // Minimal Reset Zoom pill
         Surface(
             onClick = {
                 scale = 1f
@@ -303,7 +341,7 @@ fun FloorPlan2DCanvas(
     }
 }
 
-private fun DrawScope.drawFurniturePlan(
+private fun DrawScope.drawRealFurniturePlan(
     obj: ScannedObject3D,
     center: Offset,
     w: Float,
@@ -311,37 +349,29 @@ private fun DrawScope.drawFurniturePlan(
     textMeasurer: TextMeasurer,
     labelStyle: TextStyle,
 ) {
+    val realFill = SpatialCatalog.parseColorHex(obj.dominantColorHex, InkMuted).copy(alpha = 0.42f)
+    val realStroke = SpatialCatalog.parseColorHex(obj.secondaryColorHex, FurnitureStroke2D)
+
     rotate(degrees = obj.rotationYDegrees, pivot = center) {
         val tl = Offset(center.x - w / 2f, center.y - d / 2f)
         when (obj.category) {
-            ObjectCategory.SOFA -> {
-                drawRoundRect(SofaFabric.copy(alpha = 0.25f), tl, Size(w, d), CornerRadius(4f, 4f))
-                drawRect(SofaCushion.copy(alpha = 0.35f), Offset(tl.x + w * 0.1f, tl.y + d * 0.25f), Size(w * 0.8f, d * 0.7f))
-                drawRoundRect(FurnitureStroke2D, tl, Size(w, d), CornerRadius(4f, 4f), style = Stroke(1.2.dp.toPx()))
-            }
-
-            ObjectCategory.BED -> {
-                drawRect(BedMattress, tl, Size(w, d))
-                drawRect(SofaFabric.copy(alpha = 0.22f), Offset(tl.x, tl.y + d * 0.52f), Size(w, d * 0.48f))
-                drawRoundRect(BedPillow, Offset(tl.x + w * 0.08f, tl.y + d * 0.08f), Size(w * 0.38f, d * 0.18f), CornerRadius(3f, 3f))
-                drawRoundRect(BedPillow, Offset(tl.x + w * 0.54f, tl.y + d * 0.08f), Size(w * 0.38f, d * 0.18f), CornerRadius(3f, 3f))
-                drawRect(FurnitureStroke2D, tl, Size(w, d), style = Stroke(1.2.dp.toPx()))
-            }
-
             ObjectCategory.PLANT -> {
                 val r = min(w, d) / 2f
-                drawCircle(PlantFoliage.copy(alpha = 0.25f), r, center)
-                drawCircle(AccentEmerald, r, center, style = Stroke(1.3.dp.toPx()))
+                drawCircle(realFill, r, center)
+                drawCircle(realStroke, r, center, style = Stroke(1.3.dp.toPx()))
             }
-
+            ObjectCategory.SOFA -> {
+                drawRoundRect(realFill, tl, Size(w, d), CornerRadius(4f, 4f))
+                drawRoundRect(realStroke, tl, Size(w, d), CornerRadius(4f, 4f), style = Stroke(1.2.dp.toPx()))
+            }
             else -> {
-                drawRect(FurnitureFill2D, tl, Size(w, d))
-                drawRect(FurnitureStroke2D, tl, Size(w, d), style = Stroke(1.1.dp.toPx()))
+                drawRect(realFill, tl, Size(w, d))
+                drawRect(realStroke, tl, Size(w, d), style = Stroke(1.2.dp.toPx()))
             }
         }
     }
 
-    if (w > 30f && d > 18f && obj.category != ObjectCategory.PLANT) {
+    if (w > 28f && d > 16f && obj.category != ObjectCategory.PLANT) {
         val m = textMeasurer.measure(obj.category.displayNamePt, style = labelStyle)
         drawText(m, topLeft = Offset(center.x - m.size.width / 2f, center.y - m.size.height / 2f))
     }

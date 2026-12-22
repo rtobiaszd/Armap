@@ -5,19 +5,16 @@ import com.example.model.ScannedObject3D
 import kotlin.math.hypot
 
 /**
- * Purely local rule-based spatial AI classifier that automatically names and segments rooms
- * based on detected 3D furniture categories and spatial distance (no manual room selection required).
+ * Purely local rule-based spatial classifier that automatically names and segments rooms
+ * based on real detected 3D furniture categories and spatial distance (no mock data).
  */
 object AutoRoomClassifier {
 
     const val NEW_ROOM_CLUSTER_DISTANCE_METERS = 3.2f
 
-    /**
-     * Infers the most likely room name for a spatial cluster of detected objects.
-     */
     fun inferRoomName(objectsInCluster: List<ScannedObject3D>, clusterIndex: Int): String {
         if (objectsInCluster.isEmpty()) {
-            return if (clusterIndex == 0) "Sala" else "Ambiente ${clusterIndex + 1}"
+            return "Ambiente ${clusterIndex + 1}"
         }
 
         val counts = objectsInCluster.groupingBy { it.category }.eachCount()
@@ -27,6 +24,7 @@ object AutoRoomClassifier {
             (counts[ObjectCategory.DESK] ?: 0) * 1
 
         val kitchenScore = (counts[ObjectCategory.REFRIGERATOR] ?: 0) * 5 +
+            (counts[ObjectCategory.COUNTER] ?: 0) * 3 +
             (counts[ObjectCategory.DINING_TABLE] ?: 0) * 2 +
             (counts[ObjectCategory.CHAIR] ?: 0) * 1
 
@@ -47,14 +45,10 @@ object AutoRoomClassifier {
         return if (best != null && best.second > 0) {
             best.first
         } else {
-            if (clusterIndex == 0) "Sala" else "Ambiente ${clusterIndex + 1}"
+            "Ambiente ${clusterIndex + 1}"
         }
     }
 
-    /**
-     * Assigns every object to a spatial zone automatically and infers unique room names
-     * (e.g., "Sala", "Cozinha", "Quarto", "Quarto 2").
-     */
     fun autoAssignRooms(objects: List<ScannedObject3D>): List<ScannedObject3D> {
         if (objects.isEmpty()) return emptyList()
 
@@ -88,9 +82,6 @@ object AutoRoomClassifier {
         return result
     }
 
-    /**
-     * Quickly infers which room label the user is currently standing in while scanning live.
-     */
     fun inferActiveRoomAt(
         x: Float,
         z: Float,

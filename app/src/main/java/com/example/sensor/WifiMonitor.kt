@@ -23,8 +23,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class WifiReading(
-    val rssiDbm: Int = -62,
-    val signalPercent: Int = 55,
+    val rssiDbm: Int? = null,
+    val signalPercent: Int = 0,
     val band: String = "N/D",
     val linkSpeedMbps: Int = 0,
     val ssid: String = "Sem Wi-Fi",
@@ -68,10 +68,6 @@ class WifiMonitor(context: Context) {
     fun release() {
         stop()
         scope.cancel()
-    }
-
-    fun isSignificantDrop(previousRssi: Int, currentRssi: Int): Boolean {
-        return (previousRssi - currentRssi) >= SIGNIFICANT_DROP_DBM
     }
 
     @SuppressLint("MissingPermission")
@@ -128,19 +124,20 @@ class WifiMonitor(context: Context) {
             }
         }.getOrNull()
 
-        if (info == null || info.rssi <= -127) {
+        // Never fabricate RSSI values when Wi-Fi is unavailable or disconnected.
+        if (info == null || info.rssi <= -127 || info.networkId == -1) {
             return WifiReading(
-                rssiDbm = -68,
-                signalPercent = SpatialCatalog.rssiToPercent(-68),
+                rssiDbm = null,
+                signalPercent = 0,
                 band = "N/D",
                 linkSpeedMbps = 0,
-                ssid = "Offline / Sem rede",
+                ssid = "Sem Wi-Fi",
                 isConnected = false,
             )
         }
 
         val rssi = info.rssi.coerceIn(-105, -20)
-        val freq = info.frequency.takeIf { it > 0 } ?: 2437
+        val freq = info.frequency.takeIf { it > 0 } ?: 0
         val speed = info.linkSpeed.coerceAtLeast(0)
         val rawSsid = info.ssid?.removePrefix("\"")?.removeSuffix("\"") ?: ""
         val ssid = if (rawSsid.isBlank() || rawSsid.equals("<unknown ssid>", ignoreCase = true)) {
@@ -152,7 +149,7 @@ class WifiMonitor(context: Context) {
         return WifiReading(
             rssiDbm = rssi,
             signalPercent = SpatialCatalog.rssiToPercent(rssi),
-            band = toBandLabel(freq),
+            band = if (freq > 0) toBandLabel(freq) else "N/D",
             linkSpeedMbps = speed,
             ssid = ssid,
             isConnected = true,
@@ -161,7 +158,6 @@ class WifiMonitor(context: Context) {
 
     companion object {
         const val POLL_MS = 500L
-        const val SIGNIFICANT_DROP_DBM = 12
 
         fun toBandLabel(freqMhz: Int): String = when {
             freqMhz in 2400..2500 -> "2.4 GHz"

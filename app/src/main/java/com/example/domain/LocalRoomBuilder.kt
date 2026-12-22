@@ -1,76 +1,138 @@
 package com.example.domain
 
+import com.example.model.CapturedPlaneSegment
 import com.example.model.DoorWay
 import com.example.model.FullScanProject
-import com.example.model.ObjectCategory
+import com.example.model.Point2D
+import com.example.model.Point3D
 import com.example.model.RoomStructure
 import com.example.model.ScannedObject3D
 import com.example.model.WifiPoint
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/**
+ * Reconstructs real 2D & 3D architecture strictly from captured sensor data:
+ * ARCore floor planes, vertical wall planes, 3D point cloud, camera trajectory,
+ * real Wi-Fi readings (when connected), and detected objects with real textures.
+ * Zero mock data or demo generators.
+ */
 object LocalRoomBuilder {
 
-    private const val WALL_MARGIN_METERS = 0.35f
-    private const val SNAP_STEP = 0.10f
-    private const val MIN_ROOM_SIDE = 1.80f
+    private const val WALL_MARGIN_METERS = 0.25f
+    private const val SNAP_STEP = 0.05f
+    private const val MIN_ROOM_SIDE = 1.20f
 
     fun buildProject(
+        scanId: String = UUID.randomUUID().toString(),
+        floorPlanes: List<CapturedPlaneSegment>,
+        wallPlanes: List<CapturedPlaneSegment>,
+        pointCloudSamples: List<Point3D>,
+        trajectory: List<Point3D>,
         wifiPoints: List<WifiPoint>,
         objects: List<ScannedObject3D>,
-    ): FullScanProject {
-        if (wifiPoints.isEmpty() && objects.isEmpty()) {
-            return FullScanProject(
-                rooms = emptyList(),
-                doors = emptyList(),
-                objects = emptyList(),
-                wifiPoints = emptyList(),
-                totalAreaSqMeters = 0f,
-            )
-        }
+        ambientIntensity: Float,
+        ambientColorHex: String?,
+        usedDepthApi: Boolean,
+        usedMediaPipe: Boolean,
+    ): FullScanProject? {
+        val hasAnyData = floorPlanes.isNotEmpty() ||
+            wallPlanes.isNotEmpty() ||
+            objects.isNotEmpty() ||
+            pointCloudSamples.isNotEmpty() ||
+            trajectory.isNotEmpty()
 
-        // 1. Group Wi-Fi trajectory points by room preserving capture sequence
-        val groupedPoints = LinkedHashMap<String, MutableList<WifiPoint>>()
-        for (pt in wifiPoints) {
-            groupedPoints.getOrPut(pt.roomName) { mutableListOf() }.add(pt)
-        }
-        for (obj in objects) {
-            groupedPoints.getOrPut(obj.roomName) { mutableListOf() }
-        }
+        if (!hasAnyData) return null
 
-        // 2. Build orthogonal 90° rooms snapped to 0.10m grid
-        val rooms = groupedPoints.map { (roomName, pts) ->
-            val roomObjs = objects.filter { it.roomName == roomName }
+        val assignedObjects = AutoRoomClassifier.autoAssignRooms(objects)
+
+        // Collect all room keys from objects, floor planes, wall planes, and trajectory
+        val roomNames = LinkedHashSet<String>()
+        assignedObjects.forEach { roomNames.add(it.roomName) }
+        floorPlanes.forEach { roomNames.add(it.roomName) }
+        wallPlanes.forEach { roomNames.add(it.roomName) }
+        wifiPoints.forEach { roomNames.add(it.roomName) }
+        if (roomNames.isEmpty()) roomNames.add("Ambiente 1")
+
+        // Cross-reference floorY and ceiling height from real vertical walls
+        val realFloorY = floorPlanes.map { it.centerY }.average().takeIf { !it.isNaN() }?.toFloat()
+            ?: (pointCloudSamples.minOfOrNull { it.y } ?: 0f)
+
+        val estimatedCeiling = wallPlanes
+            .map { (it.centerY + it.heightMeters / 2f) - realFloorY }
+            .filter { it in 1.8f..4.2f }
+            .maxOrNull()
+            ?: 2.55f
+
+        val rooms = roomNames.map { roomName ->
+            val rFloors = floorPlanes.filter { it.roomName == roomName }
+            val rWalls = wallPlanes.filter { it.roomName == roomName }
+            val rObjs = assignedObjects.filter { it.roomName == roomName }
+            val rWifi = wifiPoints.filter { it.roomName == roomName }
+
             var minX = Float.MAX_VALUE
             var maxX = -Float.MAX_VALUE
             var minZ = Float.MAX_VALUE
             var maxZ = -Float.MAX_VALUE
 
-            pts.forEach {
-                minX = min(minX, it.x)
-                maxX = max(maxX, it.x)
-                minZ = min(minZ, it.z)
-                maxZ = max(maxZ, it.z)
+            fun include(x: Float, z: Float) {
+                minX = min(minX, x); maxX = max(maxX, x)
+                minZ = min(minZ, z); maxZ = max(maxZ, z)
             }
-            roomObjs.forEach { obj ->
-                minX = min(minX, obj.x - obj.widthMeters / 2f)
-                maxX = max(maxX, obj.x + obj.widthMeters / 2f)
-                minZ = min(minZ, obj.z - obj.depthMeters / 2f)
-                maxZ = max(maxZ, obj.z + obj.depthMeters / 2f)
+
+            rFloors.forEach { fl ->
+                if (fl.polygonXZ.isNotEmpty()) {
+                    fl.polygonXZ.forEach { include(it.x, it.z) }
+                } else {
+                    include(fl.centerX - fl.widthMeters / 2f, fl.centerZ - fl.heightMeters / 2f)
+                    include(fl.centerX + fl.widthMeters / 2f, fl.centerZ + fl.heightMeters / 2f)
+                }
+            }
+            rWalls.forEach { w ->
+                include(w.centerX, w.centerZ)
+                w.polygonXZ.forEach { include(it.x, it.z) }
+            }
+            rObjs.forEach { obj ->
+                include(obj.x - obj.widthMeters / 2f, obj.z - obj.depthMeters / 2f)
+                include(obj.x + obj.widthMeters / 2f, obj.z + obj.depthMeters / 2f)
+            }
+            rWifi.forEach { include(it.x, it.z) }
+
+            // If this room alone had sparse bounds, fold in trajectory + point cloud
+            if (minX == Float.MAX_VALUE || (maxX - minX) < 0.8f || (maxZ - minZ) < 0.8f) {
+                trajectory.forEach { include(it.x, it.z) }
+                pointCloudSamples.forEach { include(it.x, it.z) }
             }
 
             if (minX == Float.MAX_VALUE) {
-                minX = 0f; maxX = 2f; minZ = 0f; maxZ = 2f
+                minX = -1f; maxX = 1f; minZ = -1f; maxZ = 1f
             }
 
-            val originX = snap(minX - WALL_MARGIN_METERS)
-            val originZ = snap(minZ - WALL_MARGIN_METERS)
-            val width = max(snap((maxX + WALL_MARGIN_METERS) - originX), MIN_ROOM_SIDE)
-            val length = max(snap((maxZ + WALL_MARGIN_METERS) - originZ), MIN_ROOM_SIDE)
-            val avgRssi = if (pts.isNotEmpty()) pts.map { it.rssiDbm }.average().roundToInt() else -60
+            val margin = if (rWalls.isNotEmpty()) 0.06f else WALL_MARGIN_METERS
+            val originX = snap(minX - margin)
+            val originZ = snap(minZ - margin)
+            val width = max(snap((maxX + margin) - originX), MIN_ROOM_SIDE)
+            val length = max(snap((maxZ + margin) - originZ), MIN_ROOM_SIDE)
+
+            // Real average RSSI ONLY when real Wi-Fi points exist for this room
+            val avgRssi: Int? = if (rWifi.isNotEmpty()) rWifi.map { it.rssiDbm }.average().roundToInt() else null
+
+            // Real captured floor / wall color & texture from closest planes
+            val bestFloor = rFloors.firstOrNull { it.texturePath != null } ?: rFloors.firstOrNull()
+            val bestWall = rWalls.firstOrNull { it.texturePath != null } ?: rWalls.firstOrNull()
+
+            // Convex hull from real floor plane vertices + wall points for truthful 2D outline
+            val hullPoints = mutableListOf<Point2D>()
+            rFloors.forEach { hullPoints.addAll(it.polygonXZ) }
+            val polygon = if (hullPoints.size >= 3) computeConvexHullXZ(hullPoints) else emptyList()
 
             RoomStructure(
                 name = roomName,
@@ -78,14 +140,24 @@ object LocalRoomBuilder {
                 originZ = originZ,
                 widthMeters = width,
                 lengthMeters = length,
-                areaSqMeters = round2(width * length),
+                areaSqMeters = round2(
+                    if (polygon.size >= 3) polygonArea(polygon).coerceAtLeast(width * length * 0.45f)
+                    else width * length
+                ),
                 avgRssiDbm = avgRssi,
+                ceilingHeightMeters = round2(estimatedCeiling),
+                floorY = round2(realFloorY),
+                floorColorHex = bestFloor?.dominantColorHex,
+                wallColorHex = bestWall?.dominantColorHex,
+                floorTexturePath = bestFloor?.texturePath,
+                wallTexturePath = bestWall?.texturePath,
+                polygonXZ = polygon,
             )
         }
 
         val roomMap = rooms.associateBy { it.name }
 
-        // 3. Detect doorways automatically at room transitions
+        // Detect doorways ONLY across real room transitions
         val doors = mutableListOf<DoorWay>()
         val seenPairs = mutableSetOf<Set<String>>()
         for (i in 1 until wifiPoints.size) {
@@ -95,57 +167,66 @@ object LocalRoomBuilder {
                 val key = setOf(prev.roomName, curr.roomName)
                 if (key !in seenPairs) {
                     seenPairs.add(key)
-                    doors.add(
-                        computeDoorWay(prev, curr, roomMap[prev.roomName], roomMap[curr.roomName])
-                    )
+                    doors.add(computeDoorWay(prev, curr, roomMap[prev.roomName], roomMap[curr.roomName]))
                 }
             }
         }
 
-        // 4. Clamp & orient every ScannedObject3D parallel to its nearest wall
-        val alignedObjects = objects.map { obj ->
+        // Cross-reference each object's height & position against real room bounds (preserving captured orientation!)
+        val alignedObjects = assignedObjects.map { obj ->
             val room = roomMap[obj.roomName] ?: nearestRoom(obj.x, obj.z, rooms)
             if (room == null) {
                 obj
             } else {
-                val rotY = if (obj.rotationYDegrees != 0f) {
+                val rotY = if (abs(obj.rotationYDegrees) > 1f) {
                     obj.rotationYDegrees
                 } else {
-                    computeWallAlignedRotation(obj, room)
+                    computeWallAlignedRotation(obj, room, wallPlanes)
                 }
-                val isRotated90 = (abs(rotY) % 180f) in 45f..135f
-                val effHalfX = (if (isRotated90) obj.depthMeters else obj.widthMeters) / 2f + 0.08f
-                val effHalfZ = (if (isRotated90) obj.widthMeters else obj.depthMeters) / 2f + 0.08f
-
-                val minX = room.originX + effHalfX
-                val maxX = room.originX + room.widthMeters - effHalfX
-                val minZ = room.originZ + effHalfZ
-                val maxZ = room.originZ + room.lengthMeters - effHalfZ
-
-                val clampedX = if (minX <= maxX) obj.x.coerceIn(minX, maxX) else room.originX + room.widthMeters / 2f
-                val clampedZ = if (minZ <= maxZ) obj.z.coerceIn(minZ, maxZ) else room.originZ + room.lengthMeters / 2f
-
                 obj.copy(
-                    x = round2(clampedX),
-                    z = round2(clampedZ),
-                    rotationYDegrees = rotY,
+                    y = round2(realFloorY),
+                    rotationYDegrees = round2(rotY),
                     roomName = room.name,
                 )
             }
         }
 
         val totalArea = round2(rooms.sumOf { it.areaSqMeters.toDouble() }.toFloat())
+        val timestamp = System.currentTimeMillis()
+        val labelDate = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(timestamp))
+        val name = if (rooms.size == 1) "${rooms.first().name} · $labelDate" else "Mapeamento · $labelDate"
 
         return FullScanProject(
+            id = scanId,
+            name = name,
+            createdAtMillis = timestamp,
             rooms = rooms,
+            walls = wallPlanes,
+            floorPlanes = floorPlanes,
             doors = doors,
             objects = alignedObjects,
             wifiPoints = wifiPoints,
+            pointCloudSample = pointCloudSamples.take(450),
             totalAreaSqMeters = totalArea,
+            ambientIntensity = ambientIntensity,
+            ambientColorHex = ambientColorHex,
+            usedDepthApi = usedDepthApi,
+            usedMediaPipe = usedMediaPipe,
+            usedWifi = wifiPoints.isNotEmpty(),
         )
     }
 
-    private fun computeWallAlignedRotation(obj: ScannedObject3D, room: RoomStructure): Float {
+    private fun computeWallAlignedRotation(
+        obj: ScannedObject3D,
+        room: RoomStructure,
+        realWalls: List<CapturedPlaneSegment>,
+    ): Float {
+        // Prefer orientation parallel to nearest real captured vertical ARCore wall
+        val nearestWall = realWalls.minByOrNull { hypot((it.centerX - obj.x).toDouble(), (it.centerZ - obj.z).toDouble()) }
+        if (nearestWall != null && hypot((nearestWall.centerX - obj.x).toDouble(), (nearestWall.centerZ - obj.z).toDouble()) < 2.2) {
+            return nearestWall.rotationYDegrees
+        }
+
         val distNorth = abs(obj.z - room.originZ)
         val distSouth = abs((room.originZ + room.lengthMeters) - obj.z)
         val distWest = abs(obj.x - room.originX)
@@ -153,10 +234,10 @@ object LocalRoomBuilder {
 
         val minDist = minOf(distNorth, distSouth, distWest, distEast)
         return when (minDist) {
-            distNorth -> 0f     // Back against north wall, facing south (+Z)
-            distSouth -> 180f   // Back against south wall, facing north (-Z)
-            distWest -> 90f     // Back against west wall, facing east (+X)
-            else -> 270f        // Back against east wall, facing west (-X)
+            distNorth -> 0f
+            distSouth -> 180f
+            distWest -> 90f
+            else -> 270f
         }
     }
 
@@ -178,37 +259,7 @@ object LocalRoomBuilder {
         } else {
             abs(curr.z - prev.z) >= abs(curr.x - prev.x)
         }
-
-        val x: Float
-        val z: Float
-        if (roomA != null && roomB != null) {
-            if (isHorizontal) {
-                val boundaryZ = if (roomB.originZ + roomB.lengthMeters / 2f >= roomA.originZ + roomA.lengthMeters / 2f) {
-                    (roomA.originZ + roomA.lengthMeters + roomB.originZ) / 2f
-                } else {
-                    (roomB.originZ + roomB.lengthMeters + roomA.originZ) / 2f
-                }
-                val lo = max(roomA.originX + 0.55f, roomB.originX + 0.55f)
-                val hi = min(roomA.originX + roomA.widthMeters - 0.55f, roomB.originX + roomB.widthMeters - 0.55f)
-                x = if (lo <= hi) midX.coerceIn(lo, hi) else midX
-                z = round2(boundaryZ)
-            } else {
-                val boundaryX = if (roomB.originX + roomB.widthMeters / 2f >= roomA.originX + roomA.widthMeters / 2f) {
-                    (roomA.originX + roomA.widthMeters + roomB.originX) / 2f
-                } else {
-                    (roomB.originX + roomB.widthMeters + roomA.originX) / 2f
-                }
-                val lo = max(roomA.originZ + 0.55f, roomB.originZ + 0.55f)
-                val hi = min(roomA.originZ + roomA.lengthMeters - 0.55f, roomB.originZ + roomB.lengthMeters - 0.55f)
-                x = round2(boundaryX)
-                z = if (lo <= hi) midZ.coerceIn(lo, hi) else midZ
-            }
-        } else {
-            x = midX
-            z = midZ
-        }
-
-        return DoorWay(x = x, z = z, isHorizontal = isHorizontal, betweenRooms = prev.roomName to curr.roomName)
+        return DoorWay(x = midX, z = midZ, isHorizontal = isHorizontal, betweenRooms = prev.roomName to curr.roomName)
     }
 
     private fun nearestRoom(x: Float, z: Float, rooms: List<RoomStructure>): RoomStructure? {
@@ -219,66 +270,40 @@ object LocalRoomBuilder {
         }
     }
 
-    /**
-     * Generates a complete realistic demo house (Sala, Cozinha, Quarto, Banheiro)
-     * with composite furniture items and Wi-Fi attenuation across rooms.
-     */
-    fun buildDemoHouseProject(): FullScanProject {
-        val rooms = listOf(
-            RoomStructure("Sala", 0.0f, 0.0f, 4.4f, 3.8f, 16.72f, -45),
-            RoomStructure("Cozinha", 4.4f, 0.0f, 3.2f, 3.8f, 12.16f, -59),
-            RoomStructure("Quarto", 0.0f, 3.8f, 4.4f, 3.6f, 15.84f, -68),
-            RoomStructure("Banheiro", 4.4f, 3.8f, 3.2f, 3.6f, 11.52f, -75),
-        )
+    private fun computeConvexHullXZ(points: List<Point2D>): List<Point2D> {
+        val sorted = points.distinctBy { "${it.x}_${it.z}" }.sortedWith(compareBy({ it.x }, { it.z }))
+        if (sorted.size <= 3) return sorted
 
-        val doors = listOf(
-            DoorWay(4.4f, 1.9f, isHorizontal = false, betweenRooms = "Sala" to "Cozinha"),
-            DoorWay(2.2f, 3.8f, isHorizontal = true, betweenRooms = "Sala" to "Quarto"),
-            DoorWay(4.4f, 5.4f, isHorizontal = false, betweenRooms = "Quarto" to "Banheiro"),
-        )
+        fun cross(o: Point2D, a: Point2D, b: Point2D): Float =
+            (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x)
 
-        val objects = listOf(
-            // Sala
-            ScannedObject3D("demo-sofa", ObjectCategory.SOFA, "Sofá 3 Lugares", 0.94f, 2.0f, 0f, 2.85f, 180f, 2.15f, 0.92f, 0.86f, "Sala", 14),
-            ScannedObject3D("demo-tv", ObjectCategory.TV, "Smart TV 55\"", 0.91f, 2.0f, 0.85f, 0.35f, 0f, 1.28f, 0.22f, 0.76f, "Sala", 11),
-            ScannedObject3D("demo-plant", ObjectCategory.PLANT, "Planta Ornamental", 0.83f, 0.55f, 0f, 0.55f, 0f, 0.48f, 0.48f, 1.18f, "Sala", 6),
-            // Cozinha
-            ScannedObject3D("demo-table", ObjectCategory.DINING_TABLE, "Mesa de Jantar", 0.89f, 5.9f, 0f, 2.25f, 0f, 1.50f, 0.85f, 0.76f, "Cozinha", 9),
-            ScannedObject3D("demo-chair1", ObjectCategory.CHAIR, "Cadeira A", 0.84f, 5.4f, 0f, 1.55f, 0f, 0.52f, 0.52f, 0.86f, "Cozinha", 7),
-            ScannedObject3D("demo-chair2", ObjectCategory.CHAIR, "Cadeira B", 0.82f, 6.4f, 0f, 2.95f, 180f, 0.52f, 0.52f, 0.86f, "Cozinha", 6),
-            ScannedObject3D("demo-fridge", ObjectCategory.REFRIGERATOR, "Geladeira Duplex", 0.95f, 7.05f, 0f, 0.65f, 270f, 0.76f, 0.72f, 1.84f, "Cozinha", 12),
-            // Quarto
-            ScannedObject3D("demo-bed", ObjectCategory.BED, "Cama Casal", 0.96f, 1.45f, 0f, 5.65f, 90f, 1.60f, 2.00f, 0.64f, "Quarto", 15),
-            ScannedObject3D("demo-wardrobe", ObjectCategory.WARDROBE, "Guarda-Roupa", 0.88f, 3.30f, 0f, 4.30f, 0f, 1.60f, 0.58f, 2.10f, "Quarto", 10),
-            ScannedObject3D("demo-desk", ObjectCategory.DESK, "Escrivaninha", 0.87f, 3.15f, 0f, 6.75f, 180f, 1.25f, 0.62f, 0.75f, "Quarto", 8),
-            // Banheiro
-            ScannedObject3D("demo-plant2", ObjectCategory.PLANT, "Planta Banheiro", 0.78f, 6.95f, 0f, 4.45f, 0f, 0.42f, 0.42f, 0.92f, "Banheiro", 5),
-        )
+        val lower = mutableListOf<Point2D>()
+        for (p in sorted) {
+            while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], p) <= 0f) {
+                lower.removeAt(lower.lastIndex)
+            }
+            lower.add(p)
+        }
+        val upper = mutableListOf<Point2D>()
+        for (p in sorted.reversed()) {
+            while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], p) <= 0f) {
+                upper.removeAt(upper.lastIndex)
+            }
+            upper.add(p)
+        }
+        lower.removeAt(lower.lastIndex)
+        upper.removeAt(upper.lastIndex)
+        return lower + upper
+    }
 
-        val wifiPoints = listOf(
-            WifiPoint(0.7f, 1.2f, 0.8f, -41, "5 GHz", "Sala"),
-            WifiPoint(2.0f, 1.2f, 1.5f, -44, "5 GHz", "Sala"),
-            WifiPoint(3.4f, 1.2f, 1.6f, -47, "5 GHz", "Sala"),
-            WifiPoint(2.2f, 1.2f, 3.1f, -49, "5 GHz", "Sala"),
-            WifiPoint(5.0f, 1.2f, 1.7f, -56, "5 GHz", "Cozinha"),
-            WifiPoint(6.3f, 1.2f, 1.2f, -61, "5 GHz", "Cozinha"),
-            WifiPoint(6.5f, 1.2f, 3.0f, -60, "5 GHz", "Cozinha"),
-            WifiPoint(1.9f, 1.2f, 4.5f, -64, "2.4 GHz", "Quarto"),
-            WifiPoint(0.9f, 1.2f, 6.4f, -71, "2.4 GHz", "Quarto"),
-            WifiPoint(3.2f, 1.2f, 6.1f, -68, "2.4 GHz", "Quarto"),
-            WifiPoint(5.2f, 1.2f, 4.6f, -72, "2.4 GHz", "Banheiro"),
-            WifiPoint(6.6f, 1.2f, 6.2f, -79, "2.4 GHz", "Banheiro"),
-        )
-
-        val totalArea = round2(rooms.sumOf { it.areaSqMeters.toDouble() }.toFloat())
-
-        return FullScanProject(
-            rooms = rooms,
-            doors = doors,
-            objects = objects,
-            wifiPoints = wifiPoints,
-            totalAreaSqMeters = totalArea,
-        )
+    private fun polygonArea(poly: List<Point2D>): Float {
+        var sum = 0f
+        for (i in poly.indices) {
+            val a = poly[i]
+            val b = poly[(i + 1) % poly.size]
+            sum += (a.x * b.z - b.x * a.z)
+        }
+        return abs(sum) * 0.5f
     }
 
     private fun snap(v: Float): Float = (v / SNAP_STEP).roundToInt() * SNAP_STEP

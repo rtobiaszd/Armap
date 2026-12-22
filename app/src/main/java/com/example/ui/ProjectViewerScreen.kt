@@ -1,7 +1,9 @@
 package com.example.ui
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bed
 import androidx.compose.material.icons.filled.Chair
 import androidx.compose.material.icons.filled.Checkroom
+import androidx.compose.material.icons.filled.Countertops
 import androidx.compose.material.icons.filled.Desk
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Kitchen
@@ -45,10 +48,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -60,7 +66,9 @@ import com.example.R
 import com.example.model.FullScanProject
 import com.example.model.ObjectCategory
 import com.example.model.ScannedObject3D
+import com.example.model.SpatialCatalog
 import com.example.ui.theme.AccentBlue
+import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.CanvasLight
 import com.example.ui.theme.HairlineBorder
 import com.example.ui.theme.InkPrimary
@@ -68,6 +76,7 @@ import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.theme.SurfaceSoft
 import com.example.ui.theme.SurfaceWhite
+import java.io.File
 import java.util.Locale
 
 @Composable
@@ -80,6 +89,12 @@ fun ProjectViewerScreen(
     BackHandler(onBack = viewModel::navigateBack)
     val context = LocalContext.current
 
+    val texturedCount = remember(project) {
+        project.objects.count { !it.texturePath.isNullOrBlank() } +
+            project.walls.count { !it.texturePath.isNullOrBlank() } +
+            project.floorPlanes.count { !it.texturePath.isNullOrBlank() }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -87,7 +102,7 @@ fun ProjectViewerScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Clean Minimal Header
+        // Minimal Header with real captured counts + .ZIP (.OBJ+.MTL+Texturas) export
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -95,20 +110,24 @@ fun ProjectViewerScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 IconButton(onClick = viewModel::navigateBack, modifier = Modifier.testTag("viewer_back_button")) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.btn_back), tint = InkPrimary)
                 }
                 Column {
                     Text(
-                        text = String.format(Locale.US, "%.1f m² · %d cômodos", project.totalAreaSqMeters, project.rooms.size),
+                        text = String.format(Locale.US, "%.1f m² · %d paredes", project.totalAreaSqMeters, project.walls.size),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = InkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${project.objects.size} objetos 3D identificados",
+                        text = "${project.objects.size} obj · $texturedCount texturas reais · ${project.pointCloudSample.size} pts",
                         style = MonoMetricSmall.copy(fontSize = 10.sp),
                         color = InkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -128,13 +147,26 @@ fun ProjectViewerScreen(
             }
         }
 
+        // Honest sensor fusion pills (only show sensors that genuinely contributed data)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (project.usedDepthApi) FusionBadge("Depth API")
+            if (project.usedMediaPipe) FusionBadge("MediaPipe IA")
+            if (texturedCount > 0) FusionBadge("Texturas Câmera")
+            if (project.usedWifi) FusionBadge("Wi-Fi Real")
+        }
+
         // Minimalist Segmented Pill Tabs: 2D | 3D | Objetos
         Surface(
             color = SurfaceSoft,
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
+                .padding(horizontal = 14.dp, vertical = 6.dp),
         ) {
             Row(
                 modifier = Modifier
@@ -175,12 +207,12 @@ fun ProjectViewerScreen(
             }
         }
 
-        // Subtle Wi-Fi toggle bar for 2D / 3D tabs
-        if (uiState.viewerTab == 0 || uiState.viewerTab == 1) {
+        // Wi-Fi toggle bar shown ONLY when real Wi-Fi data was actually captured
+        if ((uiState.viewerTab == 0 || uiState.viewerTab == 1) && project.wifiPoints.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                    .padding(horizontal = 18.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.End,
             ) {
@@ -204,7 +236,6 @@ fun ProjectViewerScreen(
             }
         }
 
-        // Tab Body
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (uiState.viewerTab) {
                 0 -> FloorPlan2DCanvas(
@@ -224,7 +255,7 @@ fun ProjectViewerScreen(
                     onExportObject = { viewModel.exportObjectObj(context, it) },
                 )
 
-                2 -> MinimalObjectsList(
+                2 -> RealObjectsList(
                     objects = project.objects,
                     onOpenInspector = viewModel::openObjectInspector,
                     onExportObj = { viewModel.exportObjectObj(context, it) },
@@ -235,7 +266,23 @@ fun ProjectViewerScreen(
 }
 
 @Composable
-private fun MinimalObjectsList(
+private fun FusionBadge(text: String) {
+    Surface(
+        color = SurfaceWhite,
+        shape = RoundedCornerShape(50.dp),
+        border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.45f)),
+    ) {
+        Text(
+            text = text,
+            style = MonoMetricSmall.copy(fontSize = 10.sp),
+            color = InkPrimary,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
+private fun RealObjectsList(
     objects: List<ScannedObject3D>,
     onOpenInspector: (String) -> Unit,
     onExportObj: (ScannedObject3D) -> Unit,
@@ -243,7 +290,7 @@ private fun MinimalObjectsList(
     if (objects.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
-                text = "Nenhum objeto identificado.",
+                text = "Nenhum objeto isolado detectado neste mapeamento.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = InkSecondary,
             )
@@ -257,6 +304,13 @@ private fun MinimalObjectsList(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(objects, key = { it.id }) { obj ->
+            val texBitmap = remember(obj.texturePath) {
+                obj.texturePath?.let { p ->
+                    val f = File(p)
+                    if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull() else null
+                }
+            }
+
             Surface(
                 color = SurfaceWhite,
                 shape = RoundedCornerShape(16.dp),
@@ -277,20 +331,32 @@ private fun MinimalObjectsList(
                             .weight(1f)
                             .clickable { onOpenInspector(obj.id) },
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(SurfaceSoft),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = categoryIcon(obj.category),
-                                contentDescription = obj.displayName,
-                                tint = InkPrimary,
-                                modifier = Modifier.size(22.dp),
+                        if (texBitmap != null) {
+                            Image(
+                                bitmap = texBitmap,
+                                contentDescription = "Textura real de ${obj.displayName}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp)),
                             )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(SpatialCatalog.parseColorHex(obj.dominantColorHex, SurfaceSoft)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = categoryIcon(obj.category),
+                                    contentDescription = obj.displayName,
+                                    tint = SurfaceWhite,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
+
                         Column {
                             Text(
                                 text = obj.displayName,
@@ -302,7 +368,7 @@ private fun MinimalObjectsList(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "%s · %.1f × %.1f × %.1f m",
+                                    "%s · %.2f×%.2f×%.2fm",
                                     obj.roomName,
                                     obj.widthMeters,
                                     obj.depthMeters,
@@ -310,6 +376,11 @@ private fun MinimalObjectsList(
                                 ),
                                 style = MonoMetricSmall,
                                 color = InkSecondary,
+                            )
+                            Text(
+                                text = obj.captureSource,
+                                style = MonoMetricSmall.copy(fontSize = 9.sp),
+                                color = AccentBlue,
                             )
                         }
                     }
@@ -339,7 +410,7 @@ private fun MinimalObjectsList(
                                 .testTag("quick_export_obj_${obj.id}"),
                         ) {
                             Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Filled.Download, "Exportar .OBJ", tint = SurfaceWhite, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Filled.Download, "Exportar .OBJ + Textura", tint = SurfaceWhite, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -359,5 +430,6 @@ fun categoryIcon(category: ObjectCategory): ImageVector = when (category) {
     ObjectCategory.DESK -> Icons.Filled.Desk
     ObjectCategory.WARDROBE -> Icons.Filled.Checkroom
     ObjectCategory.PLANT -> Icons.Filled.LocalFlorist
+    ObjectCategory.COUNTER -> Icons.Filled.Countertops
     ObjectCategory.UNKNOWN -> Icons.Filled.Widgets
 }

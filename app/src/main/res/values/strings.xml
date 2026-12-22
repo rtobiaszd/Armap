@@ -2,17 +2,19 @@
 <resources>
     <string name="app_name">RoomScan 3D</string>
     <string name="app_title_full">RoomScan</string>
-    <string name="home_subtitle">Aponte a câmera. A IA local mapeia cômodos, móveis e gera sua planta 2D e 3D.</string>
+    <string name="home_subtitle">Mapeie seu ambiente real em 2D e 3D com objetos individuais e texturas capturadas pela câmera.</string>
     <string name="home_badge_offline">Processamento 100% local</string>
+    <string name="home_saved_title">Mapeamentos salvos</string>
+    <string name="home_empty_saved">Nenhum ambiente mapeado ainda. Toque em Mapear para começar.</string>
     <string name="btn_start_mapping">Mapear</string>
-    <string name="btn_view_demo">Ver demonstração</string>
     <string name="btn_finish_mapping">Finalizar mapeamento</string>
-    <string name="btn_export_obj">Exportar .OBJ</string>
-    <string name="btn_export_house_obj">Casa .OBJ</string>
+    <string name="btn_export_obj">Exportar .OBJ + Textura</string>
+    <string name="btn_export_house_obj">Exportar .ZIP</string>
     <string name="btn_inspect">Ver 3D</string>
     <string name="btn_back">Voltar</string>
     <string name="btn_cancel">Cancelar</string>
     <string name="btn_grant_permissions">Permitir câmera</string>
+    <string name="btn_recheck_ar">Verificar ARCore novamente</string>
     <string name="tab_2d">2D</string>
     <string name="tab_3d">3D</string>
     <string name="tab_objects">Objetos</string>
@@ -20,9 +22,11 @@
     <string name="label_depth">Profundidade</string>
     <string name="label_height">Altura</string>
     <string name="label_wifi_heatmap">Sinal Wi-Fi</string>
-    <string name="scanning_auto_label">Mapeando automaticamente</string>
-    <string name="ar_unavailable_short">ARCore indisponível neste aparelho. Toque em "Ver demonstração" para explorar a planta 2D, 3D e exportação .OBJ.</string>
-    <string name="model_missing_short">Modelo IA offline não incluído em assets/. Apenas geometria espacial ativa.</string>
-    <string name="permission_needed_title">Acesso à câmera</string>
-    <string name="permission_needed_body">Necessário para mapear cômodos e identificar móveis localmente, sem enviar dados para a internet.</string>
+    <string name="scanning_auto_label">Lendo ambiente…</string>
+    <string name="ar_unavailable_title">ARCore indisponível</string>
+    <string name="ar_unavailable_short">Este dispositivo não possui Google Play Services for AR instalado ou compatível. O mapeamento real exige câmera com suporte a ARCore.</string>
+    <string name="model_missing_short">Sem modelo .tflite em assets/: usando geometria ARCore + profundidade + cores reais da câmera.</string>
+    <string name="permission_needed_title">Acesso à câmera e localização</string>
+    <string name="permission_needed_body">Necessário para capturar geometria, texturas reais e sinal Wi-Fi do ambiente localmente, sem internet.</string>
+    <string name="scan_empty_warning">Nenhum dado espacial capturado ainda. Mova a câmera lentamente pelo cômodo.</string>
 </resources>
