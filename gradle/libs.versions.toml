@@ -44,6 +44,7 @@ arcore = "1.48.0"
 sceneview = "2.3.0"
 mediapipeTasksVision = "0.10.21"
 kotlinxSerializationJson = "1.8.0"
+litert = "2.3.0"
 
 
 [libraries]
@@ -102,6 +103,8 @@ arcore = { group = "com.google.ar", name = "core", version.ref = "arcore" }
 sceneview-arsceneview = { group = "io.github.sceneview", name = "arsceneview", version.ref = "sceneview" }
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediapipeTasksVision" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version.ref = "litert" }
 
 
 [plugins]

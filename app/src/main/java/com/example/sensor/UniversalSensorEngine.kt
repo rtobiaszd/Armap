@@ -25,10 +25,12 @@ data class UniversalSensorPose(
     val yawDegrees: Float = 0f,       // 0..360 compass heading
     val pitchDegrees: Float = 0f,     // negative = looking down, positive = looking up
     val rollDegrees: Float = 0f,
+    val angularVelocityRadPerSec: Float = 0f,
     val stepCount: Int = 0,
     val ambientLux: Float? = null,
     val ambientIntensity: Float = 1.0f,
     val hasOrientationSensor: Boolean = false,
+    val hasGyroscopeSensor: Boolean = false,
     val hasStepSensor: Boolean = false,
     val hasLightSensor: Boolean = false,
 ) {
@@ -38,9 +40,10 @@ data class UniversalSensorPose(
 }
 
 /**
- * Pure Android IMU + Light + Dead-Reckoning Step Tracker for devices WITHOUT ARCore.
+ * Pure Android IMU + Gyroscope + Light + Dead-Reckoning Step Tracker.
  * Uses only real hardware sensors:
  * - TYPE_ROTATION_VECTOR (or GAME_ROTATION_VECTOR / ACCEL+MAG fallback) for 3D heading & tilt
+ * - TYPE_GYROSCOPE for real-time angular velocity (motion-blur frame rejection)
  * - TYPE_LINEAR_ACCELERATION (or high-pass ACCELEROMETER) for real step detection & trajectory
  * - TYPE_LIGHT for real ambient lux intensity
  */
@@ -52,6 +55,7 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
 
     private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
     private val linearAccelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
@@ -60,9 +64,10 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
     private val _pose = MutableStateFlow(
         UniversalSensorPose(
             hasOrientationSensor = rotationSensor != null || (accelSensor != null && magSensor != null),
+            hasGyroscopeSensor = gyroSensor != null,
             hasStepSensor = linearAccelSensor != null || accelSensor != null,
             hasLightSensor = lightSensor != null,
-        )
+        ),
     )
     val pose: StateFlow<UniversalSensorPose> = _pose.asStateFlow()
 
@@ -85,6 +90,11 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
     private var currentYawRad = 0f
     private var currentPitchRad = 0f
     private var currentRollRad = 0f
+    private var prevYawRad = 0f
+    private var prevPitchRad = 0f
+    private var prevOrientationMs = 0L
+    private var currentAngularVelRadS = 0f
+    private var lastGyroUpdateMs = 0L
     private var currentLux: Float? = null
 
     private var isStarted = false
@@ -99,6 +109,10 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
         } ?: run {
             accelSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
             magSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        }
+
+        gyroSensor?.let {
+            sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
         linearAccelSensor?.let {
@@ -126,17 +140,19 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
         stepCount = 0
         lastStepMs = 0L
         zeroYawOffsetRad = null
+        prevOrientationMs = 0L
+        currentAngularVelRadS = 0f
+        lastGyroUpdateMs = 0L
         emitPose()
     }
 
     /**
      * Advances the world trajectory along the current IMU compass heading using real
-     * radial optical-flow displacement estimated from consecutive camera video frames.
+     * radial displacement when confirmed.
      */
     fun applyVisualMotionDelta(forwardMeters: Float) {
         if (!isStarted || forwardMeters <= 0.04f || forwardMeters > 0.65f) return
         val now = SystemClock.uptimeMillis()
-        // Avoid double-counting if an accelerometer step fired within the last 260ms
         if (now - lastStepMs < 260L) return
         lastStepMs = now
         posX += sin(currentYawRad) * forwardMeters
@@ -152,6 +168,16 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
                 SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
                 updateAnglesFromMatrix(rotMatrix)
                 emitPose()
+            }
+
+            Sensor.TYPE_GYROSCOPE -> {
+                val wx = event.values[0]
+                val wy = event.values[1]
+                val wz = event.values[2]
+                val mag = sqrt(wx * wx + wy * wy + wz * wz)
+                // Smooth spikes slightly with fast EMA so instantaneous jitter settles cleanly
+                currentAngularVelRadS = currentAngularVelRadS * 0.25f + mag * 0.75f
+                lastGyroUpdateMs = SystemClock.uptimeMillis()
             }
 
             Sensor.TYPE_MAGNETIC_FIELD -> {
@@ -201,7 +227,6 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
 
     private fun updateAnglesFromMatrix(matrix: FloatArray) {
         val displayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
-        // Remap for portrait upright handheld scanning (camera looks out the back along Z)
         val ok = when (displayRotation) {
             Surface.ROTATION_90 -> SensorManager.remapCoordinateSystem(matrix, SensorManager.AXIS_Z, SensorManager.AXIS_MINUS_X, remappedMatrix)
             Surface.ROTATION_270 -> SensorManager.remapCoordinateSystem(matrix, SensorManager.AXIS_MINUS_Z, SensorManager.AXIS_X, remappedMatrix)
@@ -216,9 +241,24 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
             zeroYawOffsetRad = rawYaw
         }
         currentYawRad = rawYaw - (zeroYawOffsetRad ?: 0f)
-        // Negate pitch so looking down is negative and looking up is positive
         currentPitchRad = -orientationAngles[1]
         currentRollRad = orientationAngles[2]
+
+        // Fallback angular velocity estimation if hardware gyroscope is absent or stale
+        val now = SystemClock.uptimeMillis()
+        if (gyroSensor == null || now - lastGyroUpdateMs > 250L) {
+            if (prevOrientationMs > 0L) {
+                val dt = ((now - prevOrientationMs).coerceAtLeast(10L)) / 1000f
+                var dYaw = abs(currentYawRad - prevYawRad)
+                if (dYaw > Math.PI) dYaw = (2.0 * Math.PI - dYaw).toFloat()
+                val dPitch = abs(currentPitchRad - prevPitchRad)
+                val estVel = sqrt(dYaw * dYaw + dPitch * dPitch) / dt
+                currentAngularVelRadS = currentAngularVelRadS * 0.35f + estVel * 0.65f
+            }
+            prevYawRad = currentYawRad
+            prevPitchRad = currentPitchRad
+            prevOrientationMs = now
+        }
     }
 
     private fun detectStepFromLinearAccel(ax: Float, ay: Float, az: Float) {
@@ -250,10 +290,12 @@ class UniversalSensorEngine(context: Context) : SensorEventListener {
             yawDegrees = round2(yawDeg),
             pitchDegrees = round2(pitchDeg),
             rollDegrees = round2(rollDeg),
+            angularVelocityRadPerSec = round2(currentAngularVelRadS),
             stepCount = stepCount,
             ambientLux = lux?.let { round1(it) },
             ambientIntensity = ambientIntensity,
             hasOrientationSensor = rotationSensor != null || (accelSensor != null && magSensor != null),
+            hasGyroscopeSensor = gyroSensor != null,
             hasStepSensor = linearAccelSensor != null || accelSensor != null,
             hasLightSensor = lightSensor != null,
         )

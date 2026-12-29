@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.FileProvider
+import com.example.model.DenseMeshData
 import com.example.model.FullScanProject
 import com.example.model.ScannedObject3D
 import com.example.model.SpatialCatalog
@@ -81,6 +82,22 @@ object ObjMeshExporter {
         objSb.appendLine("mtllib $baseName.mtl")
 
         val writer = ObjWriter(objSb)
+
+        // 0. Export continuous fused triangulated dense mesh (RANSAC walls + voxel floor)
+        val denseMesh = project.denseMesh
+        if (denseMesh != null && denseMesh.indices.size >= 3 && denseMesh.positions.size >= 9) {
+            val denseTex = denseMesh.texturePath?.let { File(it) }?.takeIf { it.exists() }
+            val denseMatName = "mat_dense_mesh"
+            materials[denseMatName] = MaterialEntry(
+                name = denseMatName,
+                color = Color(0xFFE5E9EE),
+                roughness = 0.80f,
+                textureFile = denseTex,
+                textureZipName = denseTex?.let { "textures/dense_mesh.jpg" },
+            )
+            objSb.appendLine("o DenseReconstructedMesh")
+            writer.appendIndexedTriangulatedMesh(denseMesh, denseMatName)
+        }
 
         // 1. Export real room floors & textured planes
         project.rooms.forEachIndexed { idx, room ->
@@ -345,6 +362,73 @@ object ObjMeshExporter {
             vertexOffset += 8
             uvOffset += 4
             normalOffset += 6
+        }
+
+        fun appendIndexedTriangulatedMesh(
+            mesh: DenseMeshData,
+            materialName: String,
+        ) {
+            val vCount = minOf(
+                mesh.positions.size / 3,
+                mesh.normals.size / 3,
+                mesh.uvs.size / 2,
+            )
+            if (vCount < 3 || mesh.indices.size < 3) return
+
+            sb.appendLine("g dense_surface_mesh")
+            sb.appendLine("usemtl $materialName")
+
+            for (i in 0 until vCount) {
+                val x = mesh.positions[i * 3]
+                val y = mesh.positions[i * 3 + 1]
+                val z = mesh.positions[i * 3 + 2]
+                if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                    sb.appendLine(String.format(Locale.US, "v %.4f %.4f %.4f", x, y, z))
+                } else {
+                    sb.appendLine("v 0.0000 0.0000 0.0000")
+                }
+            }
+            for (i in 0 until vCount) {
+                val u = mesh.uvs[i * 2].coerceIn(0f, 1f)
+                val v = mesh.uvs[i * 2 + 1].coerceIn(0f, 1f)
+                sb.appendLine(String.format(Locale.US, "vt %.4f %.4f", u, v))
+            }
+            for (i in 0 until vCount) {
+                val nx = mesh.normals[i * 3]
+                val ny = mesh.normals[i * 3 + 1]
+                val nz = mesh.normals[i * 3 + 2]
+                if (nx.isFinite() && ny.isFinite() && nz.isFinite()) {
+                    sb.appendLine(String.format(Locale.US, "vn %.4f %.4f %.4f", nx, ny, nz))
+                } else {
+                    sb.appendLine("vn 0.0000 1.0000 0.0000")
+                }
+            }
+
+            var t = 0
+            while (t + 2 < mesh.indices.size) {
+                val i0 = mesh.indices[t]
+                val i1 = mesh.indices[t + 1]
+                val i2 = mesh.indices[t + 2]
+                t += 3
+                if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount &&
+                    i0 != i1 && i1 != i2 && i0 != i2
+                ) {
+                    val v0 = vertexOffset + i0
+                    val v1 = vertexOffset + i1
+                    val v2 = vertexOffset + i2
+                    val t0 = uvOffset + i0
+                    val t1 = uvOffset + i1
+                    val t2 = uvOffset + i2
+                    val n0 = normalOffset + i0
+                    val n1 = normalOffset + i1
+                    val n2 = normalOffset + i2
+                    sb.appendLine("f $v0/$t0/$n0 $v1/$t1/$n1 $v2/$t2/$n2")
+                }
+            }
+
+            vertexOffset += vCount
+            uvOffset += vCount
+            normalOffset += vCount
         }
     }
 }

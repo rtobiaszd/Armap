@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material.icons.filled.Countertops
 import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Desk
+import androidx.compose.material.icons.filled.DirectionsBike
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fence
 import androidx.compose.material.icons.filled.Kitchen
@@ -437,6 +438,7 @@ fun categoryIcon(category: ObjectCategory): ImageVector = when (category) {
     ObjectCategory.DESK -> Icons.Filled.Desk
     ObjectCategory.WARDROBE -> Icons.Filled.Checkroom
     ObjectCategory.PLANT -> Icons.Filled.LocalFlorist
+    ObjectCategory.BICYCLE -> Icons.Filled.DirectionsBike
     ObjectCategory.COUNTER -> Icons.Filled.Countertops
     ObjectCategory.DOOR -> Icons.Filled.SensorDoor
     ObjectCategory.WINDOW -> Icons.Filled.Window

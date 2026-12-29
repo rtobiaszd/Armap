@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.DepthSourceMode
 import com.example.ai.FrameDetection2D
 import com.example.ai.LiveSceneSuggestion
 import com.example.ai.Object3DTracker
@@ -14,6 +15,7 @@ import com.example.domain.AutoRoomClassifier
 import com.example.domain.LocalRoomBuilder
 import com.example.export.ObjMeshExporter
 import com.example.model.CapturedPlaneSegment
+import com.example.model.DenseMeshData
 import com.example.model.FullScanProject
 import com.example.model.Point3D
 import com.example.model.ScannedObject3D
@@ -53,6 +55,7 @@ data class ScanUiState(
     val floorPlanes: List<CapturedPlaneSegment> = emptyList(),
     val wallPlanes: List<CapturedPlaneSegment> = emptyList(),
     val pointCloudSamples: List<Point3D> = emptyList(),
+    val denseMesh: DenseMeshData? = null,
     val scannedObjects: List<ScannedObject3D> = emptyList(),
     val liveDetections: List<FrameDetection2D> = emptyList(),
     val liveSuggestions: List<LiveSceneSuggestion> = emptyList(),
@@ -139,40 +142,35 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Authoritatively mirrors ArchitecturalMeshEngine's fused & ghost-pruned state so
-     * reprocessing cleans and sharpens walls/corners/floors instead of piling up duplicate segments.
+     * Authoritatively mirrors VoxelMapEngine's fused 4 cm spatial voxel grid,
+     * selective RANSAC plane snapping, and triangulated surface mesh.
      */
-    fun applyAuthoritativeArchMesh(
+    fun applyAuthoritativeVoxelMap(
         floors: List<CapturedPlaneSegment>,
         walls: List<CapturedPlaneSegment>,
-        structures: List<ScannedObject3D>,
         pointCloud: List<Point3D>,
+        denseMesh: DenseMeshData,
+        floorY: Float,
+        usedDepth: Boolean,
         ambientIntensity: Float,
     ) {
-        seenFloorIds.clear()
-        floors.forEach { seenFloorIds[it.id] = it }
-
-        seenWallIds.clear()
-        walls.forEach { seenWallIds[it.id] = it }
+        if (floors.isNotEmpty()) {
+            seenFloorIds.clear()
+            floors.forEach { seenFloorIds[it.id] = it }
+        }
+        if (walls.isNotEmpty()) {
+            seenWallIds.clear()
+            walls.forEach { seenWallIds[it.id] = it }
+        }
 
         _uiState.update { st ->
-            // Preserve user-tapped/manually committed objects while authoritatively syncing MALHA_3D_REFINADA structures
-            val manualObjs = st.scannedObjects.filter { it.captureSource != "MALHA_3D_REFINADA" }
-            val mergedObjs = (manualObjs + structures)
-            val reclassified = AutoRoomClassifier.autoAssignRooms(mergedObjs)
-            val activeRoom = AutoRoomClassifier.inferActiveRoomAt(st.cameraX, st.cameraZ, reclassified)
-
-            val mergedCloud = if (pointCloud.isNotEmpty()) {
-                val combined = st.pointCloudSamples + pointCloud
-                if (combined.size > 480) combined.takeLast(480) else combined
-            } else st.pointCloudSamples
-
             st.copy(
                 floorPlanes = seenFloorIds.values.toList(),
                 wallPlanes = seenWallIds.values.toList(),
-                scannedObjects = reclassified,
-                pointCloudSamples = mergedCloud,
-                activeRoom = activeRoom,
+                pointCloudSamples = if (pointCloud.isNotEmpty()) pointCloud else st.pointCloudSamples,
+                denseMesh = if (denseMesh.indices.isNotEmpty()) denseMesh else st.denseMesh,
+                floorY = floorY,
+                usedDepthApi = st.usedDepthApi || usedDepth,
                 ambientIntensity = ambientIntensity,
             )
         }
@@ -216,6 +214,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 floorPlanes = emptyList(),
                 wallPlanes = emptyList(),
                 pointCloudSamples = emptyList(),
+                denseMesh = null,
                 scannedObjects = emptyList(),
                 liveDetections = emptyList(),
                 liveSuggestions = emptyList(),
@@ -363,6 +362,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             floorPlanes = st.floorPlanes,
             wallPlanes = st.wallPlanes,
             pointCloudSamples = st.pointCloudSamples,
+            denseMesh = st.denseMesh,
             trajectory = st.trajectory,
             wifiPoints = autoWifi,
             objects = autoObjects,

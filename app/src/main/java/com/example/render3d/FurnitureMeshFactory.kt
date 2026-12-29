@@ -105,6 +105,7 @@ object FurnitureMeshFactory {
             ObjectCategory.REFRIGERATOR -> buildFridgeParts(w, h, d, primary, secondary, r)
             ObjectCategory.WARDROBE -> buildWardrobeParts(w, h, d, primary, secondary, r)
             ObjectCategory.PLANT -> buildPlantParts(w, h, d, primary, secondary, r)
+            ObjectCategory.BICYCLE -> buildBicycleParts(w, h, d, primary, secondary, r)
             ObjectCategory.DOOR -> buildDoorParts(w, h, d, primary, secondary, r)
             ObjectCategory.WINDOW -> buildWindowParts(w, h, d, primary, secondary, r)
             ObjectCategory.LOW_WALL -> buildLowWallParts(w, h, d, primary, secondary, r)
@@ -483,6 +484,25 @@ object FurnitureMeshFactory {
             PartBox("corner_spine", 0f, h / 2f, 0f, t, h, t, darken(secondary, 0.85f), roughness = r),
             PartBox("corner_wing_x", wing / 2f, h / 2f, 0f, wing, h, t * 0.85f, primary, roughness = r, usePrimaryTexture = true),
             PartBox("corner_wing_z", 0f, h / 2f, wing / 2f, t * 0.85f, h, wing, secondary, roughness = r),
+        )
+    }
+
+    private fun buildBicycleParts(
+        w: Float, h: Float, d: Float,
+        primary: Color, secondary: Color, r: Float,
+    ): List<PartBox> {
+        val wheelD = minOf(h * 0.62f, w * 0.38f).coerceIn(0.45f, 0.72f)
+        val wheelY = wheelD / 2f
+        val wheelSpan = (w * 0.32f).coerceAtLeast(0.42f)
+        val tireCol = Color(0xFF1E293B)
+        return listOf(
+            PartBox("wheel_front", wheelSpan, wheelY, 0f, wheelD, wheelD, 0.07f, tireCol, roughness = 0.82f),
+            PartBox("wheel_rear", -wheelSpan, wheelY, 0f, wheelD, wheelD, 0.07f, tireCol, roughness = 0.82f),
+            PartBox("frame_main", 0f, h * 0.52f, 0f, wheelSpan * 1.65f, 0.07f, 0.06f, primary, metallic = 0.4f, roughness = r, usePrimaryTexture = true),
+            PartBox("seat_post", -wheelSpan * 0.32f, h * 0.68f, 0f, 0.05f, h * 0.38f, 0.05f, secondary, metallic = 0.35f, roughness = 0.45f),
+            PartBox("saddle", -wheelSpan * 0.34f, h * 0.88f, 0f, 0.24f, 0.07f, 0.14f, tireCol, roughness = 0.75f),
+            PartBox("stem", wheelSpan * 0.72f, h * 0.70f, 0f, 0.05f, h * 0.46f, 0.05f, secondary, metallic = 0.4f, roughness = 0.40f),
+            PartBox("handlebar", wheelSpan * 0.72f, h * 0.94f, 0f, 0.10f, 0.05f, d.coerceIn(0.42f, 0.62f), tireCol, roughness = 0.60f),
         )
     }
 

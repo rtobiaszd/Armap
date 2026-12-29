@@ -101,11 +101,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.ai.AmbientLightData
+import com.example.ai.DepthSourceMode
+import com.example.ai.LiveMeshEdge2D
 import com.example.ai.LiveSceneSuggestion
-import com.example.ai.MeshPatchOverlay
+import com.example.ai.LiveVoxelPoint2D
 import com.example.ai.Object3DTracker
 import com.example.ai.RealFrameSnapshot
-import com.example.ai.VideoRayHit
 import com.example.ai.TrackerStatus
 import com.example.model.CapturedPlaneSegment
 import com.example.model.ObjectCategory
@@ -178,7 +179,8 @@ fun LiveArScanScreen(
     }
     val trackerStatus by tracker.status.collectAsState()
     val liveSuggestions by tracker.liveSuggestions.collectAsState()
-    val archMesh by tracker.archMeshResult.collectAsState()
+    val archMesh by tracker.voxelMapResult.collectAsState()
+    val depthSourceMode by tracker.depthSourceMode.collectAsState()
 
     val sensorEngine = remember(context) { UniversalSensorEngine(context) }
     val universalPose by sensorEngine.pose.collectAsState()
@@ -220,7 +222,7 @@ fun LiveArScanScreen(
 
     LaunchedEffect(Unit) {
         tracker.initialize()
-        tracker.resetVideoMapper()
+        tracker.resetVoxelMapping()
         checkArCoreAvailability()
         sensorEngine.resetOrigin()
         if (!hasCameraPerm || !hasLocationPerm) {
@@ -361,19 +363,22 @@ fun LiveArScanScreen(
             }
         }
 
-        // 2. Live Progressive 3D Wireframe Mesh + Floor/Wall Contour Overlay
-        if (hasCameraPerm && isUsingUniversal && archMesh != null) {
-            VideoContourOverlay(
-                rayHits = archMesh?.rayHits.orEmpty(),
-                modifier = Modifier.fillMaxSize(),
-            )
+        // 2. Live Dense Voxel Cloud + Triangulated Mesh Wireframe Overlay + Real Object Brackets
+        if (hasCameraPerm && archMesh != null) {
             Live3DMeshOverlay(
-                patches = archMesh?.meshPatches.orEmpty(),
+                voxels = archMesh?.liveVoxels2D.orEmpty(),
+                edges = archMesh?.liveMeshEdges2D.orEmpty(),
+                sceneHint = archMesh?.sceneHintPt,
+                isRejected = archMesh?.isFrameRejected == true,
                 modifier = Modifier.fillMaxSize(),
             )
-        } else if (hasCameraPerm && liveSuggestions.isNotEmpty()) {
+        }
+        val objectBoxes = remember(liveSuggestions) {
+            liveSuggestions.filter { it.isFromMediaPipe && it.confidence >= 0.48f }
+        }
+        if (hasCameraPerm && objectBoxes.isNotEmpty()) {
             LiveSuggestionsOverlay(
-                suggestions = liveSuggestions,
+                suggestions = objectBoxes,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -431,22 +436,40 @@ fun LiveArScanScreen(
                     currentSide = currentCardinal,
                     hasFloor = uiState.floorPlanes.isNotEmpty(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (isUsingUniversal && archMesh != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (archMesh != null) {
                         SensorChip(label = archMesh!!.terrainType.labelPt, active = archMesh!!.terrainType != TerrainType.UNKNOWN)
                         SensorChip(
-                            label = "Malha ${archMesh!!.totalMeshCells} · ${archMesh!!.globalRefinementPercent}%",
-                            active = archMesh!!.globalRefinementPercent >= 40,
+                            label = "Voxels ${archMesh!!.totalVoxels} · ${archMesh!!.globalRefinementPercent}%",
+                            active = archMesh!!.globalRefinementPercent >= 35,
                         )
-                        if (archMesh!!.buildingCount > 0) {
-                            SensorChip(label = "Prédios: ${archMesh!!.buildingCount}", active = true)
+                        SensorChip(
+                            label = "${archMesh!!.totalTriangles} tri",
+                            active = archMesh!!.totalTriangles > 0,
+                        )
+                        SensorChip(
+                            label = archMesh!!.sourceMode.labelPt,
+                            active = archMesh!!.sourceMode != DepthSourceMode.MODEL_MISSING &&
+                                archMesh!!.sourceMode != DepthSourceMode.UNAVAILABLE,
+                        )
+                    } else {
+                        SensorChip(
+                            label = depthSourceMode.labelPt,
+                            active = depthSourceMode != DepthSourceMode.MODEL_MISSING &&
+                                depthSourceMode != DepthSourceMode.UNAVAILABLE,
+                        )
+                        if (trackerStatus is TrackerStatus.Ready) {
+                            SensorChip(label = (trackerStatus as TrackerStatus.Ready).delegate, active = true)
                         }
-                    } else if (trackerStatus is TrackerStatus.Ready) {
-                        SensorChip(label = "Malha 3D", active = true)
                     }
                     if (isUsingArCore) {
                         SensorChip(label = "ARCore", active = true)
-                        SensorChip(label = if (uiState.usedDepthApi) "Depth" else "Depth —", active = uiState.usedDepthApi)
+                        SensorChip(label = if (uiState.usedDepthApi) "RawDepth" else "Depth —", active = uiState.usedDepthApi)
                     } else {
                         SensorChip(label = "Zoom $actualZoomLabel", active = requestedZoom < 0.8f)
                         SensorChip(label = String.format(Locale.US, "%.0f°", universalPose.yawDegrees), active = universalPose.hasOrientationSensor)
@@ -536,7 +559,9 @@ fun LiveArScanScreen(
         val hasRealData = uiState.floorPlanes.isNotEmpty() ||
             uiState.wallPlanes.isNotEmpty() ||
             uiState.scannedObjects.isNotEmpty() ||
-            uiState.trajectory.isNotEmpty()
+            uiState.trajectory.isNotEmpty() ||
+            uiState.pointCloudSamples.isNotEmpty() ||
+            (uiState.denseMesh?.indices?.isNotEmpty() == true)
 
         if (hasRealData) {
             LiveMiniMapCard(
@@ -646,12 +671,14 @@ fun LiveArScanScreen(
                     if (isUsingUniversal) {
                         OutlinedButton(
                             onClick = {
-                                val mesh = tracker.processArchMeshFrame(
+                                val mesh = tracker.processUniversalDepthAndFuse(
                                     camX = universalPose.x,
                                     camY = universalPose.y,
                                     camZ = universalPose.z,
                                     yawDegrees = universalPose.yawDegrees,
                                     pitchDegrees = universalPose.pitchDegrees,
+                                    rollDegrees = universalPose.rollDegrees,
+                                    angularVelocityRadPerSec = universalPose.angularVelocityRadPerSec,
                                     ambientIntensity = universalPose.ambientIntensity,
                                     activeRoom = uiState.activeRoom,
                                     texturesDir = viewModel.activeTexturesDir(),
@@ -659,15 +686,47 @@ fun LiveArScanScreen(
                                 )
                                 if (mesh != null) {
                                     viewModel.onCameraPoseUpdated(universalPose.x, universalPose.y, universalPose.z)
-                                    viewModel.updateTerrainAndMeshStats(mesh.terrainType, mesh.globalRefinementPercent, mesh.totalMeshCells)
-                                    viewModel.applyAuthoritativeArchMesh(
+                                    viewModel.updateTerrainAndMeshStats(
+                                        terrain = mesh.terrainType,
+                                        refinementPercent = mesh.globalRefinementPercent,
+                                        totalCells = mesh.totalVoxels,
+                                    )
+                                    viewModel.applyAuthoritativeVoxelMap(
                                         floors = mesh.refinedFloors,
                                         walls = mesh.refinedWalls,
-                                        structures = mesh.refinedStructures,
-                                        pointCloud = mesh.pointCloud,
+                                        pointCloud = mesh.voxelPointCloud,
+                                        denseMesh = mesh.denseMesh,
+                                        floorY = mesh.floorY,
+                                        usedDepth = mesh.sourceMode == DepthSourceMode.ARCORE_RAW_DEPTH ||
+                                            mesh.sourceMode == DepthSourceMode.HYBRID_ARCORE_LITERT,
                                         ambientIntensity = universalPose.ambientIntensity,
                                     )
-                                    viewModel.showToast("Malha refinada (${mesh.terrainType.labelPt} · ${mesh.globalRefinementPercent}%)")
+                                    if (mesh.refinedWalls.isEmpty()) {
+                                        tracker.captureOrthogonalWallOrFloor(
+                                            camX = universalPose.x,
+                                            camY = universalPose.y,
+                                            camZ = universalPose.z,
+                                            yawDegrees = universalPose.yawDegrees,
+                                            pitchDegrees = universalPose.pitchDegrees,
+                                            ambientIntensity = universalPose.ambientIntensity,
+                                            activeRoom = uiState.activeRoom,
+                                            texturesDir = viewModel.activeTexturesDir(),
+                                            forceWall = true,
+                                        )?.let { wallSeg ->
+                                            viewModel.applyRealSpatialSnapshot(
+                                                RealFrameSnapshot(
+                                                    floors = emptyList(),
+                                                    walls = listOf(wallSeg),
+                                                    planeObjects = emptyList(),
+                                                    pointCloudSamples = emptyList(),
+                                                    ambientLight = AmbientLightData(universalPose.ambientIntensity, "#FFFFFF"),
+                                                    usedDepthApi = false,
+                                                    trackingFloorY = uiState.floorY,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    viewModel.showToast("Malha fundida (${mesh.totalVoxels} voxels · ${mesh.totalTriangles} tri)")
                                 }
                             },
                             shape = RoundedCornerShape(16.dp),
@@ -913,6 +972,8 @@ private fun SensorChip(label: String, active: Boolean) {
             text = label,
             style = MonoMetricSmall.copy(fontSize = 9.5.sp),
             color = if (active) InkPrimary else InkSecondary,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
@@ -1060,33 +1121,37 @@ private fun UniversalCameraSensorLayer(
                             } else bmp
                             tracker.analyzeBitmap(upright)
                             val p = latestPose
-                            val mesh = tracker.processArchMeshFrame(
+                            val mesh = tracker.processUniversalDepthAndFuse(
                                 camX = p.x,
                                 camY = p.y,
                                 camZ = p.z,
                                 yawDegrees = p.yawDegrees,
                                 pitchDegrees = p.pitchDegrees,
+                                rollDegrees = p.rollDegrees,
+                                angularVelocityRadPerSec = p.angularVelocityRadPerSec,
                                 ambientIntensity = p.ambientIntensity,
                                 activeRoom = latestRoom,
                                 texturesDir = texturesDir,
                             )
                             if (mesh != null) {
                                 mainExecutor.execute {
-                                    if (mesh.visualForwardMeters > 0f) {
-                                        sensorEngine.applyVisualMotionDelta(mesh.visualForwardMeters)
-                                    }
                                     viewModel.updateTerrainAndMeshStats(
                                         terrain = mesh.terrainType,
                                         refinementPercent = mesh.globalRefinementPercent,
-                                        totalCells = mesh.totalMeshCells,
+                                        totalCells = mesh.totalVoxels,
                                     )
-                                    viewModel.applyAuthoritativeArchMesh(
-                                        floors = mesh.refinedFloors,
-                                        walls = mesh.refinedWalls,
-                                        structures = mesh.refinedStructures,
-                                        pointCloud = mesh.pointCloud,
-                                        ambientIntensity = p.ambientIntensity,
-                                    )
+                                    if (!mesh.isFrameRejected && (mesh.refinedWalls.isNotEmpty() || mesh.refinedFloors.isNotEmpty() || mesh.voxelPointCloud.isNotEmpty())) {
+                                        viewModel.applyAuthoritativeVoxelMap(
+                                            floors = mesh.refinedFloors,
+                                            walls = mesh.refinedWalls,
+                                            pointCloud = mesh.voxelPointCloud,
+                                            denseMesh = mesh.denseMesh,
+                                            floorY = mesh.floorY,
+                                            usedDepth = mesh.sourceMode == DepthSourceMode.ARCORE_RAW_DEPTH ||
+                                                mesh.sourceMode == DepthSourceMode.HYBRID_ARCORE_LITERT,
+                                            ambientIntensity = p.ambientIntensity,
+                                        )
+                                    }
                                 }
                             }
                             upright.recycle()
@@ -1171,9 +1236,47 @@ private fun UniversalCameraSensorLayer(
         }
     }
 
-    // Furniture/object auto-detection intentionally disabled — ArchitecturalMeshEngine handles
-    // progressive refinement of Parede, Mureta, Porta, Janela, Escada, Telhado, Prédio & Terreno.
-    LaunchedEffect(Unit) { }
+    // Register ONLY multi-frame confirmed MediaPipe neural objects (prevents duplicate object spam)
+    LaunchedEffect(liveSuggestions) {
+        val now = SystemClock.uptimeMillis()
+        liveSuggestions
+            .filter {
+                it.isFromMediaPipe &&
+                    it.category != ObjectCategory.UNKNOWN &&
+                    it.stabilityFrames >= 2 &&
+                    it.confidence >= 0.50f
+            }
+            .forEach { sug ->
+                val lastMs = lastAutoObjMs[sug.category] ?: 0L
+                if (now - lastMs < 1400L) return@forEach
+                lastAutoObjMs[sug.category] = now
+                val det = com.example.ai.FrameDetection2D(
+                    category = sug.category,
+                    rawLabel = sug.labelPt,
+                    confidence = sug.confidence,
+                    boundingBox = RectF(
+                        sug.boxNorm.left * 1000f,
+                        sug.boxNorm.top * 1000f,
+                        sug.boxNorm.right * 1000f,
+                        sug.boxNorm.bottom * 1000f,
+                    ),
+                    imageWidth = 1000,
+                    imageHeight = 1000,
+                )
+                tracker.estimateObject3DFromAngles(
+                    detection = det,
+                    camX = latestPose.x,
+                    camY = latestPose.y,
+                    camZ = latestPose.z,
+                    yawDegrees = latestPose.yawDegrees,
+                    pitchDegrees = latestPose.pitchDegrees,
+                    activeRoom = latestRoom,
+                    texturesDir = texturesDir,
+                )?.let { candidate ->
+                    viewModel.registerDetectedObject3D(candidate)
+                }
+            }
+    }
 
     Box(
         modifier = Modifier
@@ -1285,6 +1388,8 @@ private fun AutoArCameraLayer(
 
     var latestFrame by remember { mutableStateOf<Frame?>(null) }
     var lastSnapshotMs by remember { mutableStateOf(0L) }
+    var prevPoseMs by remember { mutableStateOf(0L) }
+    val prevFwd = remember { floatArrayOf(0f, 0f, -1f) }
     val texturesDir = remember(uiState.activeScanId) { viewModel.activeTexturesDir() }
 
     Box(
@@ -1318,10 +1423,10 @@ private fun AutoArCameraLayer(
             sessionConfiguration = { session, config ->
                 config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                 config.lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
-                config.depthMode = if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                    Config.DepthMode.AUTOMATIC
-                } else {
-                    Config.DepthMode.DISABLED
+                config.depthMode = when {
+                    session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY) -> Config.DepthMode.RAW_DEPTH_ONLY
+                    session.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> Config.DepthMode.AUTOMATIC
+                    else -> Config.DepthMode.DISABLED
                 }
             },
             onSessionUpdated = { session, frame ->
@@ -1330,7 +1435,22 @@ private fun AutoArCameraLayer(
                     val pose = frame.camera.pose
                     val zAxis = FloatArray(3)
                     pose.getTransformedAxis(2, 1f, zAxis, 0)
-                    val yawDeg = Math.toDegrees(kotlin.math.atan2((-zAxis[0]).toDouble(), (-zAxis[2]).toDouble())).toFloat()
+                    val fwdX = -zAxis[0]
+                    val fwdY = -zAxis[1]
+                    val fwdZ = -zAxis[2]
+
+                    val now = SystemClock.uptimeMillis()
+                    val angularVel = if (prevPoseMs > 0L && now > prevPoseMs) {
+                        val dt = (now - prevPoseMs) / 1000f
+                        val dot = (fwdX * prevFwd[0] + fwdY * prevFwd[1] + fwdZ * prevFwd[2]).coerceIn(-1f, 1f)
+                        kotlin.math.acos(dot) / dt.coerceAtLeast(0.01f)
+                    } else 0f
+                    prevPoseMs = now
+                    prevFwd[0] = fwdX
+                    prevFwd[1] = fwdY
+                    prevFwd[2] = fwdZ
+
+                    val yawDeg = Math.toDegrees(kotlin.math.atan2(fwdX.toDouble(), fwdZ.toDouble())).toFloat()
                     onYawUpdated((yawDeg + 360f) % 360f)
 
                     val newWifi = viewModel.onCameraPoseUpdated(pose.tx(), pose.ty(), pose.tz())
@@ -1354,7 +1474,32 @@ private fun AutoArCameraLayer(
 
                     tracker.analyzeFrame(frame)
 
-                    val now = SystemClock.uptimeMillis()
+                    val arMesh = tracker.processArCoreDepthAndFuse(
+                        frame = frame,
+                        angularVelocityRadPerSec = angularVel,
+                        activeRoom = uiState.activeRoom,
+                        texturesDir = texturesDir,
+                    )
+                    if (arMesh != null) {
+                        viewModel.updateTerrainAndMeshStats(
+                            terrain = arMesh.terrainType,
+                            refinementPercent = arMesh.globalRefinementPercent,
+                            totalCells = arMesh.totalVoxels,
+                        )
+                        if (!arMesh.isFrameRejected && (arMesh.refinedWalls.isNotEmpty() || arMesh.refinedFloors.isNotEmpty() || arMesh.voxelPointCloud.isNotEmpty())) {
+                            viewModel.applyAuthoritativeVoxelMap(
+                                floors = arMesh.refinedFloors,
+                                walls = arMesh.refinedWalls,
+                                pointCloud = arMesh.voxelPointCloud,
+                                denseMesh = arMesh.denseMesh,
+                                floorY = arMesh.floorY,
+                                usedDepth = arMesh.sourceMode == DepthSourceMode.ARCORE_RAW_DEPTH ||
+                                    arMesh.sourceMode == DepthSourceMode.HYBRID_ARCORE_LITERT,
+                                ambientIntensity = uiState.ambientIntensity,
+                            )
+                        }
+                    }
+
                     if (now - lastSnapshotMs >= 650L) {
                         lastSnapshotMs = now
                         val snapshot = tracker.captureRealSpatialSnapshot(
@@ -1367,18 +1512,20 @@ private fun AutoArCameraLayer(
                             existingObjTextures = viewModel.existingObjTextureMap(),
                         )
                         viewModel.applyRealSpatialSnapshot(snapshot)
-                    }
 
-                    uiState.liveDetections.forEach { det ->
-                        tracker.estimateObject3DFromFrame(
-                            detection = det,
-                            frame = frame,
-                            activeRoom = uiState.activeRoom,
-                            floorY = uiState.floorY,
-                            texturesDir = texturesDir,
-                        )?.let { candidate ->
-                            viewModel.registerDetectedObject3D(candidate)
-                        }
+                        uiState.liveDetections
+                            .filter { it.confidence >= 0.50f }
+                            .forEach { det ->
+                                tracker.estimateObject3DFromFrame(
+                                    detection = det,
+                                    frame = frame,
+                                    activeRoom = uiState.activeRoom,
+                                    floorY = uiState.floorY,
+                                    texturesDir = texturesDir,
+                                )?.let { candidate ->
+                                    viewModel.registerDetectedObject3D(candidate)
+                                }
+                            }
                     }
                 }
             },
@@ -1463,12 +1610,14 @@ private fun LiveSuggestionsOverlay(
 
 @Composable
 private fun Live3DMeshOverlay(
-    patches: List<MeshPatchOverlay>,
+    voxels: List<LiveVoxelPoint2D>,
+    edges: List<LiveMeshEdge2D>,
+    sceneHint: String?,
+    isRejected: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    if (patches.isEmpty()) return
     val textMeasurer = rememberTextMeasurer()
-    val labelStyle = TextStyle(
+    val hintStyle = TextStyle(
         fontFamily = JetBrainsMonoFontFamily,
         fontSize = 10.sp,
         fontWeight = FontWeight.SemiBold,
@@ -1476,178 +1625,68 @@ private fun Live3DMeshOverlay(
     )
 
     Canvas(modifier = modifier) {
-        patches.forEach { p ->
-            val meshCol = when {
-                p.structureTag == "QUINA" -> Color(0xFF38BDF8)
-                p.structureTag == "ESCADA" -> Color(0xFFA78BFA)
-                p.observationCount >= 7 -> AccentEmerald
-                p.observationCount >= 3 -> AccentBlue
+        // 1. Projected triangulated surface mesh edges from fused RANSAC planes & floor grid
+        edges.forEach { e ->
+            val edgeCol = when {
+                e.confidence >= 0.75f -> AccentEmerald
+                e.confidence >= 0.50f -> AccentBlue
                 else -> Color(0xFF06B6D4)
             }
-            val n = p.subdivisions.coerceIn(2, 6)
-            val fillAlpha = when {
-                p.observationCount >= 7 -> 0.13f
-                p.observationCount >= 3 -> 0.08f
-                else -> 0.04f
-            }
-            val lineAlpha = when {
-                p.observationCount >= 7 -> 0.72f
-                p.observationCount >= 3 -> 0.54f
-                else -> 0.38f
-            }
-            val lineW = (if (p.observationCount >= 7) 1.5.dp else 1.dp).toPx()
+            drawLine(
+                color = edgeCol.copy(alpha = (0.32f + e.confidence * 0.48f).coerceIn(0.28f, 0.80f)),
+                start = Offset(e.x0 * size.width, e.y0 * size.height),
+                end = Offset(e.x1 * size.width, e.y1 * size.height),
+                strokeWidth = (if (e.confidence >= 0.75f) 1.5.dp else 1.0.dp).toPx(),
+            )
+        }
 
-            val tl: Offset
-            val tr: Offset
-            val br: Offset
-            val bl: Offset
-            if (p.quadNorm.size == 4) {
-                tl = Offset((p.quadNorm[0].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[0].second * size.height).coerceIn(96f, size.height - 96f))
-                tr = Offset((p.quadNorm[1].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[1].second * size.height).coerceIn(96f, size.height - 96f))
-                br = Offset((p.quadNorm[2].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[2].second * size.height).coerceIn(96f, size.height - 96f))
-                bl = Offset((p.quadNorm[3].first * size.width).coerceIn(4f, size.width - 4f), (p.quadNorm[3].second * size.height).coerceIn(96f, size.height - 96f))
-            } else {
-                val left = (p.boxNorm.left * size.width).coerceIn(6f, size.width - 28f)
-                val top = (p.boxNorm.top * size.height).coerceIn(108f, size.height - 150f)
-                val right = (p.boxNorm.right * size.width).coerceIn(left + 32f, size.width - 6f)
-                val bottom = (p.boxNorm.bottom * size.height).coerceIn(top + 32f, size.height - 105f)
-                tl = Offset(left, top); tr = Offset(right, top); br = Offset(right, bottom); bl = Offset(left, bottom)
-            }
+        // 2. Projected dense 4 cm spatial voxels colored by confidence / sample density + real RGB core
+        voxels.forEach { pt ->
+            val px = Offset(pt.normX * size.width, pt.normY * size.height)
+            if (px.y < 92f || px.y > size.height - 96f) return@forEach
 
-            fun bilerp(u: Float, v: Float): Offset {
-                val topPt = Offset(tl.x + (tr.x - tl.x) * u, tl.y + (tr.y - tl.y) * u)
-                val botPt = Offset(bl.x + (br.x - bl.x) * u, bl.y + (br.y - bl.y) * u)
-                return Offset(topPt.x + (botPt.x - topPt.x) * v, topPt.y + (botPt.y - topPt.y) * v)
+            val confCol = when {
+                pt.sampleCount >= 4 || pt.confidence >= 0.78f -> AccentEmerald
+                pt.sampleCount >= 2 || pt.confidence >= 0.52f -> AccentBlue
+                else -> Color(0xFFF59E0B)
             }
+            val rgbCol = SpatialCatalog.parseColorHex(pt.colorHex, confCol)
+            val radiusPx = when {
+                pt.sampleCount >= 4 -> 3.8.dp.toPx()
+                pt.sampleCount >= 2 -> 3.0.dp.toPx()
+                else -> 2.3.dp.toPx()
+            }
+            drawCircle(
+                color = confCol.copy(alpha = 0.85f),
+                radius = radiusPx,
+                center = px,
+            )
+            drawCircle(
+                color = rgbCol,
+                radius = (radiusPx * 0.58f).coerceAtLeast(1.2.dp.toPx()),
+                center = px,
+            )
+        }
 
-            val quadPath = Path().apply {
-                moveTo(tl.x, tl.y); lineTo(tr.x, tr.y); lineTo(br.x, br.y); lineTo(bl.x, bl.y); close()
-            }
-            drawPath(quadPath, meshCol.copy(alpha = fillAlpha))
-
-            if (p.structureTag == "QUINA") {
-                // Crisp vertical dihedral corner rib + two angled perspective wing edges
-                val topMid = bilerp(0.5f, 0f)
-                val botMid = bilerp(0.5f, 1f)
-                drawLine(meshCol.copy(alpha = 0.92f), topMid, botMid, strokeWidth = 2.6.dp.toPx())
-                drawLine(meshCol.copy(alpha = 0.55f), tl, topMid, strokeWidth = lineW)
-                drawLine(meshCol.copy(alpha = 0.55f), topMid, tr, strokeWidth = lineW)
-                drawLine(meshCol.copy(alpha = 0.55f), bl, botMid, strokeWidth = lineW)
-                drawLine(meshCol.copy(alpha = 0.55f), botMid, br, strokeWidth = lineW)
-                drawCircle(SurfaceWhite, 4.dp.toPx(), topMid)
-                drawCircle(meshCol, 2.8.dp.toPx(), topMid)
-                drawCircle(SurfaceWhite, 4.dp.toPx(), botMid)
-                drawCircle(meshCol, 2.8.dp.toPx(), botMid)
-            } else {
-                // Perspective bilinear-warped 3D wireframe + diagonal triangle ribs
-                val cols = if (p.structureTag == "ESCADA") 2 else n
-                for (r in 0..n) {
-                    val v = r.toFloat() / n
-                    drawLine(meshCol.copy(alpha = lineAlpha), bilerp(0f, v), bilerp(1f, v), lineW)
-                }
-                for (c in 0..cols) {
-                    val u = c.toFloat() / cols
-                    drawLine(meshCol.copy(alpha = lineAlpha), bilerp(u, 0f), bilerp(u, 1f), lineW)
-                }
-                val diagAlpha = lineAlpha * 0.48f
-                for (r in 0 until n) {
-                    val v0 = r.toFloat() / n
-                    val v1 = (r + 1).toFloat() / n
-                    for (c in 0 until cols) {
-                        val u0 = c.toFloat() / cols
-                        val u1 = (c + 1).toFloat() / cols
-                        drawLine(meshCol.copy(alpha = diagAlpha), bilerp(u0, v0), bilerp(u1, v1), lineW * 0.7f)
-                    }
-                }
-                if (p.observationCount >= 3) {
-                    val vr = (if (p.observationCount >= 7) 2.5.dp else 1.8.dp).toPx()
-                    for (r in 0..n) {
-                        val v = r.toFloat() / n
-                        for (c in 0..cols) {
-                            val u = c.toFloat() / cols
-                            drawCircle(meshCol.copy(alpha = 0.85f), vr, bilerp(u, v))
-                        }
-                    }
-                }
-            }
-
-            val stageTxt = when {
-                p.observationCount >= 7 -> "Refinado"
-                p.observationCount >= 3 -> "Refinando"
-                else -> "Rascunho"
-            }
-            val label = String.format(Locale.US, "%s · %d%% (%s)", p.labelPt, (p.confidence * 100f).toInt(), stageTxt)
-            val m = textMeasurer.measure(label, style = labelStyle)
-            val pillW = m.size.width + 24f
-            val pillH = m.size.height + 8f
-            val anchorX = min(tl.x, bl.x)
-            val anchorY = min(tl.y, tr.y)
-            val pillTop = (anchorY - pillH - 4f).coerceAtLeast(106f)
-            val pillLeft = anchorX.coerceIn(6f, (size.width - pillW - 6f).coerceAtLeast(6f))
+        // 3. Rejection or Fusion status banner
+        val bannerText = when {
+            isRejected -> "Movimento rápido / lente obstruída — frame ignorado"
+            !sceneHint.isNullOrBlank() -> sceneHint
+            else -> null
+        }
+        if (bannerText != null) {
+            val m = textMeasurer.measure(bannerText, style = hintStyle)
+            val pillW = minOf(size.width - 28f, m.size.width + 26f)
+            val pillH = m.size.height + 10f
+            val pillLeft = (size.width - pillW) / 2f
+            val pillTop = 132.dp.toPx()
             drawRoundRect(
-                color = InkPrimary.copy(alpha = 0.86f),
+                color = (if (isRejected) Color(0xFFB45309) else InkPrimary).copy(alpha = 0.82f),
                 topLeft = Offset(pillLeft, pillTop),
                 size = Size(pillW, pillH),
-                cornerRadius = CornerRadius(7f, 7f),
+                cornerRadius = CornerRadius(10f, 10f),
             )
-            drawCircle(meshCol, 4.dp.toPx(), Offset(pillLeft + 10f, pillTop + pillH / 2f))
-            drawText(m, topLeft = Offset(pillLeft + 18f, pillTop + 4f))
-        }
-    }
-}
-
-@Composable
-private fun VideoContourOverlay(
-    rayHits: List<VideoRayHit>,
-    modifier: Modifier = Modifier,
-) {
-    if (rayHits.size < 2) return
-    Canvas(modifier = modifier) {
-        val path = Path()
-        rayHits.forEachIndexed { idx, hit ->
-            val x = hit.normX * size.width
-            val y = hit.seamNormY * size.height
-            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        drawPath(
-            path = path,
-            color = AccentEmerald.copy(alpha = 0.72f),
-            style = Stroke(width = 2.4.dp.toPx()),
-        )
-        rayHits.forEach { hit ->
-            val x = hit.normX * size.width
-            val y = hit.seamNormY * size.height
-            val dotColor = when {
-                hit.isCornerInflection -> Color(0xFF38BDF8)
-                hit.isOpenCorridor -> AccentBlue
-                else -> AccentEmerald
-            }
-            if (hit.isCornerInflection) {
-                // Vertical corner crease tick rising upward from seam corner
-                drawLine(
-                    color = dotColor.copy(alpha = 0.70f),
-                    start = Offset(x, (y - 65.dp.toPx()).coerceAtLeast(100f)),
-                    end = Offset(x, y),
-                    strokeWidth = 2.dp.toPx(),
-                )
-            } else {
-                drawLine(
-                    color = dotColor.copy(alpha = 0.35f),
-                    start = Offset(x, y),
-                    end = Offset(x, (y + 26.dp.toPx()).coerceAtMost(size.height)),
-                    strokeWidth = 1.2.dp.toPx(),
-                )
-            }
-            drawCircle(
-                color = SurfaceWhite,
-                radius = (if (hit.isCornerInflection) 5.2.dp else 4.dp).toPx(),
-                center = Offset(x, y),
-            )
-            drawCircle(
-                color = dotColor,
-                radius = (if (hit.isCornerInflection) 3.4.dp else 2.6.dp).toPx(),
-                center = Offset(x, y),
-            )
+            drawText(m, topLeft = Offset(pillLeft + 13f, pillTop + 5f))
         }
     }
 }
@@ -1910,10 +1949,18 @@ private fun DrawScope.drawMiniIsometric3D(
         drawPath(wp, edgeCol, style = Stroke(if (wall.observationCount >= 6) 1.5f else 1.0f))
     }
 
-    // Live RGB 3D point cloud directly from video
-    pointCloud.takeLast(90).forEach { pt ->
-        val col = SpatialCatalog.parseColorHex(pt.colorHex, AccentBlue).copy(alpha = 0.78f)
-        drawCircle(col, radius = 1.4.dp.toPx(), center = iso(pt.x, pt.y.coerceIn(0f, 2.5f), pt.z))
+    // Dense fused 4 cm spatial voxel cloud colored by confidence & sample density
+    pointCloud.takeLast(240).forEach { pt ->
+        val confCol = when {
+            pt.sampleCount >= 4 || pt.confidence >= 0.78f -> AccentEmerald
+            pt.sampleCount >= 2 || pt.confidence >= 0.52f -> AccentBlue
+            else -> Color(0xFFF59E0B)
+        }
+        val rgbCol = SpatialCatalog.parseColorHex(pt.colorHex, confCol)
+        val center = iso(pt.x, pt.y.coerceIn(0f, 2.8f), pt.z)
+        val rad = if (pt.sampleCount >= 4) 1.9.dp.toPx() else 1.3.dp.toPx()
+        drawCircle(confCol.copy(alpha = 0.70f), radius = rad, center = center)
+        drawCircle(rgbCol.copy(alpha = 0.90f), radius = rad * 0.55f, center = center)
     }
 
     // Real extruded 3D architectural structures: Door, Window, Mureta, Escada, Telhado, Prédio

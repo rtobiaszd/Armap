@@ -42,6 +42,18 @@ data class Point3D(
     val y: Float,
     val z: Float,
     val colorHex: String? = null,
+    val confidence: Float = 1.0f,
+    val sampleCount: Int = 1,
+)
+
+@Serializable
+data class DenseMeshData(
+    val positions: List<Float> = emptyList(),   // flat [x, y, z, ...]
+    val normals: List<Float> = emptyList(),     // flat [nx, ny, nz, ...]
+    val uvs: List<Float> = emptyList(),         // flat [u, v, ...]
+    val colors: List<Float> = emptyList(),      // flat [r, g, b, ...] in 0..1
+    val indices: List<Int> = emptyList(),       // triangle index triples
+    val texturePath: String? = null,
 )
 
 @Serializable
@@ -64,6 +76,7 @@ enum class ObjectCategory(
     DESK("Escrivaninha", 1.20f, 0.62f, 0.75f, 0.65f, 2.20f, 0.60f, 1.05f),
     WARDROBE("Guarda-Roupa", 1.60f, 0.58f, 2.10f, 0.65f, 3.00f, 1.40f, 2.60f),
     PLANT("Planta", 0.45f, 0.45f, 1.12f, 0.20f, 1.10f, 0.30f, 2.20f),
+    BICYCLE("Bicicleta", 1.70f, 0.58f, 1.05f, 1.10f, 2.10f, 0.70f, 1.35f),
     COUNTER("Bancada / Superfície", 1.10f, 0.65f, 0.88f, 0.35f, 3.50f, 0.30f, 1.50f),
     DOOR("Porta", 0.85f, 0.12f, 2.10f, 0.60f, 1.40f, 1.75f, 2.40f),
     WINDOW("Janela", 1.20f, 0.14f, 1.10f, 0.55f, 2.80f, 0.55f, 1.85f),
@@ -86,12 +99,14 @@ enum class ObjectCategory(
             "wardrobe", "cabinet" -> WARDROBE
             "sink", "oven", "microwave", "toilet" -> COUNTER
             "potted plant", "plant" -> PLANT
+            "bicycle" -> BICYCLE
             "door" -> DOOR
             "window" -> WINDOW
             else -> UNKNOWN
         }
 
         val mediaPipeAllowlist: List<String> = listOf(
+            "bicycle",
             "couch",
             "bench",
             "bed",
@@ -204,6 +219,7 @@ data class FullScanProject(
     val objects: List<ScannedObject3D>,
     val wifiPoints: List<WifiPoint>,
     val pointCloudSample: List<Point3D> = emptyList(),
+    val denseMesh: DenseMeshData? = null,
     val totalAreaSqMeters: Float,
     val ambientIntensity: Float = 1.0f,
     val ambientColorHex: String? = null,

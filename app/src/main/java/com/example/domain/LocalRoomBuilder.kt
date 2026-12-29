@@ -1,6 +1,7 @@
 package com.example.domain
 
 import com.example.model.CapturedPlaneSegment
+import com.example.model.DenseMeshData
 import com.example.model.DoorWay
 import com.example.model.FullScanProject
 import com.example.model.ObjectCategory
@@ -38,6 +39,7 @@ object LocalRoomBuilder {
         floorPlanes: List<CapturedPlaneSegment>,
         wallPlanes: List<CapturedPlaneSegment>,
         pointCloudSamples: List<Point3D>,
+        denseMesh: DenseMeshData? = null,
         trajectory: List<Point3D>,
         wifiPoints: List<WifiPoint>,
         objects: List<ScannedObject3D>,
@@ -52,6 +54,7 @@ object LocalRoomBuilder {
             wallPlanes.isNotEmpty() ||
             objects.isNotEmpty() ||
             pointCloudSamples.isNotEmpty() ||
+            (denseMesh != null && denseMesh.indices.isNotEmpty()) ||
             trajectory.isNotEmpty()
 
         if (!hasAnyData) return null
@@ -257,7 +260,8 @@ object LocalRoomBuilder {
             doors = doors,
             objects = alignedObjects,
             wifiPoints = wifiPoints,
-            pointCloudSample = pointCloudSamples.takeLast(450),
+            pointCloudSample = pointCloudSamples.takeLast(520),
+            denseMesh = denseMesh?.takeIf { it.indices.isNotEmpty() },
             totalAreaSqMeters = totalArea,
             ambientIntensity = ambientIntensity,
             ambientColorHex = ambientColorHex,

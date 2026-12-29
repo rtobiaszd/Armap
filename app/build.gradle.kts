@@ -131,6 +131,8 @@ dependencies {
   implementation(libs.arcore)
   implementation(libs.sceneview.arsceneview)
   implementation(libs.mediapipe.tasks.vision)
+  implementation(libs.litert)
+  implementation(libs.litert.gpu)
   implementation(libs.kotlinx.serialization.json)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)

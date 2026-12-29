@@ -81,13 +81,14 @@ class Object3DTracker(
 ) {
     private var objectDetector: ObjectDetector? = null
     private val sceneAnalyzer = LiveSceneAnalyzer()
-    private val videoMapper = VideoSpatialMapper()
-    private val archMeshEngine = ArchitecturalMeshEngine()
+    private val hybridDepthProvider = HybridDepthProvider(context)
+    private val voxelMapEngine = VoxelMapEngine()
     private val isProcessing = AtomicBoolean(false)
     private val lastInferenceMs = AtomicLong(0L)
     private val lastSurfaceSampleMs = AtomicLong(0L)
     private val lastSceneAnalyzeMs = AtomicLong(0L)
     private val lastVideoMapMs = AtomicLong(0L)
+    private val lastArDepthMs = AtomicLong(0L)
 
     private val _status = MutableStateFlow<TrackerStatus>(TrackerStatus.Idle)
     val status: StateFlow<TrackerStatus> = _status.asStateFlow()
@@ -95,11 +96,11 @@ class Object3DTracker(
     private val _liveSuggestions = MutableStateFlow<List<LiveSceneSuggestion>>(emptyList())
     val liveSuggestions: StateFlow<List<LiveSceneSuggestion>> = _liveSuggestions.asStateFlow()
 
-    private val _video3DUpdate = MutableStateFlow<VideoFrame3DUpdate?>(null)
-    val video3DUpdate: StateFlow<VideoFrame3DUpdate?> = _video3DUpdate.asStateFlow()
+    private val _voxelMapResult = MutableStateFlow<VoxelMapFrameResult?>(null)
+    val voxelMapResult: StateFlow<VoxelMapFrameResult?> = _voxelMapResult.asStateFlow()
 
-    private val _archMeshResult = MutableStateFlow<ArchMeshFrameResult?>(null)
-    val archMeshResult: StateFlow<ArchMeshFrameResult?> = _archMeshResult.asStateFlow()
+    private val _depthSourceMode = MutableStateFlow(DepthSourceMode.UNAVAILABLE)
+    val depthSourceMode: StateFlow<DepthSourceMode> = _depthSourceMode.asStateFlow()
 
     @Volatile
     private var lastFrameWidth: Int = 640
@@ -133,49 +134,94 @@ class Object3DTracker(
 
     fun latestSuggestions(): List<LiveSceneSuggestion> = _liveSuggestions.value
 
-    fun resetVideoMapper() {
-        videoMapper.reset()
-        archMeshEngine.reset()
-        _video3DUpdate.value = null
-        _archMeshResult.value = null
+    fun resetVoxelMapping() {
+        hybridDepthProvider.reset()
+        voxelMapEngine.reset()
+        _voxelMapResult.value = null
     }
 
     /**
-     * Terrain-first progressive 3D architectural mesh refinement pass.
-     * Furniture object detection is disabled — focuses 100% on terrain, walls, low walls (muretas),
-     * doors, windows, stairs, roofs, and building facades.
+     * Hybrid Dual-Engine Pipeline (ARCore 6DoF Pose/PointCloud/RawDepth + LiteRT GPU Depth + Scale/Shift Fit):
+     * Fuses calibrated 3D depth vertices into the 4 cm VoxelMapEngine with selective plane snapping.
      */
-    fun processArchMeshFrame(
+    fun processArCoreDepthAndFuse(
+        frame: Frame,
+        angularVelocityRadPerSec: Float,
+        activeRoom: String,
+        texturesDir: File?,
+        minIntervalMs: Long = AR_DEPTH_INTERVAL_MS,
+    ): VoxelMapFrameResult? {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastArDepthMs.get() < minIntervalMs) return null
+        lastArDepthMs.set(now)
+        val texBmp = snapshotLastBitmap()
+        return try {
+            val depthFrame = hybridDepthProvider.processArCoreHybridFrame(
+                frame = frame,
+                cameraBitmap = texBmp,
+                angularVelocityRadPerSec = angularVelocityRadPerSec,
+                activeDetections = freshMediaPipeDetections(now),
+                nowMs = now,
+            )
+            _depthSourceMode.value = depthFrame.sourceMode
+            val result = voxelMapEngine.integrateDepthFrame(
+                depthFrame = depthFrame,
+                cameraBitmapForTexture = texBmp,
+                activeRoom = activeRoom,
+                texturesDir = texturesDir,
+            )
+            _voxelMapResult.value = result
+            result
+        } finally {
+            texBmp?.recycle()
+        }
+    }
+
+    /**
+     * Universal Fallback Layer (Non-ARCore devices: CameraX + LiteRT Monocular Depth + UniversalSensorEngine):
+     * Runs Depth-Anything-V2 ViT-S via LiteRT (GPU/CPU) with Min-Max + EMA filtering,
+     * back-projects to 3D with zoom-calibrated intrinsics & 6DoF IMU pose, and fuses into VoxelMapEngine.
+     */
+    fun processUniversalDepthAndFuse(
         camX: Float,
         camY: Float,
         camZ: Float,
         yawDegrees: Float,
         pitchDegrees: Float,
+        rollDegrees: Float = 0f,
+        angularVelocityRadPerSec: Float = 0f,
         ambientIntensity: Float,
         activeRoom: String,
         texturesDir: File?,
         minIntervalMs: Long = VIDEO_MAP_INTERVAL_MS,
-    ): ArchMeshFrameResult? {
+    ): VoxelMapFrameResult? {
         val now = SystemClock.uptimeMillis()
         if (now - lastVideoMapMs.get() < minIntervalMs) return null
         val snap = snapshotLastBitmap() ?: return null
         lastVideoMapMs.set(now)
         return try {
-            val result = archMeshEngine.processFrame(
+            val depthFrame = hybridDepthProvider.processUniversalMonocularFrame(
                 bitmap = snap,
                 camX = camX,
                 camY = camY,
                 camZ = camZ,
                 yawDegrees = yawDegrees,
                 pitchDegrees = pitchDegrees,
+                rollDegrees = rollDegrees,
+                angularVelocityRadPerSec = angularVelocityRadPerSec,
                 zoomRatio = activeZoomRatio,
                 ambientIntensity = ambientIntensity,
-                activeRoom = activeRoom,
-                texturesDir = texturesDir,
+                activeDetections = freshMediaPipeDetections(now),
                 nowMs = now,
             )
-            _archMeshResult.value = result
-            _liveSuggestions.value = result.suggestions
+            _depthSourceMode.value = depthFrame.sourceMode
+            val result = voxelMapEngine.integrateDepthFrame(
+                depthFrame = depthFrame,
+                cameraBitmapForTexture = snap,
+                activeRoom = activeRoom,
+                texturesDir = texturesDir,
+            )
+            _voxelMapResult.value = result
             result
         } catch (_: Throwable) {
             null
@@ -184,82 +230,34 @@ class Object3DTracker(
         }
     }
 
-    /**
-     * Runs real-time Video-to-3D raycasting + optical-flow motion estimation against the latest
-     * upright camera bitmap using the live IMU pose (works on EVERY phone with or without ARCore).
-     */
-    fun processVideoFrame3D(
-        camX: Float,
-        camY: Float,
-        camZ: Float,
-        yawDegrees: Float,
-        pitchDegrees: Float,
-        ambientIntensity: Float,
-        activeRoom: String,
-        texturesDir: File?,
-        minIntervalMs: Long = VIDEO_MAP_INTERVAL_MS,
-    ): VideoFrame3DUpdate? {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastVideoMapMs.get() < minIntervalMs) return null
-        val snap = snapshotLastBitmap() ?: return null
-        lastVideoMapMs.set(now)
-        return try {
-            val update = videoMapper.processFrame(
-                bitmap = snap,
-                camX = camX,
-                camY = camY,
-                camZ = camZ,
-                yawDegrees = yawDegrees,
-                pitchDegrees = pitchDegrees,
-                zoomRatio = activeZoomRatio,
-                ambientIntensity = ambientIntensity,
-                activeRoom = activeRoom,
-                texturesDir = texturesDir,
-                nowMs = now,
-            )
-            _video3DUpdate.value = update
-            update
-        } catch (_: Throwable) {
-            null
-        } finally {
-            snap.recycle()
-        }
-    }
-
     fun initialize() {
-        if (!OBJECT_DETECTION_ENABLED) {
-            _status.value = TrackerStatus.Ready("Malha 3D")
-            return
+        hybridDepthProvider.initializeMonocularModelAsync { mode ->
+            _depthSourceMode.value = mode
+            _status.value = when (mode) {
+                DepthSourceMode.HYBRID_ARCORE_LITERT -> TrackerStatus.Ready("ARCore + LiteRT")
+                DepthSourceMode.LITERT_MONOCULAR_GPU -> TrackerStatus.Ready("LiteRT GPU")
+                DepthSourceMode.LITERT_MONOCULAR_CPU -> TrackerStatus.Ready("LiteRT CPU")
+                DepthSourceMode.ARCORE_RAW_DEPTH -> TrackerStatus.Ready("ARCore Depth")
+                DepthSourceMode.SEMANTIC_IMU_GROUND -> TrackerStatus.Ready("Objetos IA + IMU")
+                DepthSourceMode.MODEL_MISSING -> if (objectDetector != null) {
+                    TrackerStatus.Ready("EfficientDet IA")
+                } else {
+                    TrackerStatus.ModelMissing
+                }
+                DepthSourceMode.UNAVAILABLE -> TrackerStatus.Ready("ARCore / IMU")
+            }
         }
-        if (objectDetector != null) return
-
-        val exists = runCatching {
-            val assets = context.assets.list("") ?: emptyArray()
-            assets.contains(MODEL_ASSET_NAME)
-        }.getOrDefault(false)
-
-        if (!exists) {
-            _status.value = TrackerStatus.ModelMissing
-            return
-        }
-
-        // EfficientDet-Lite0 INT8 is optimized for CPU across ALL Android devices without
-        // GPU/OpenGL EGL context failures on CameraX/ARCore background threads.
-        val cpuAttempt = runCatching { createDetector(Delegate.CPU) }
-        if (cpuAttempt.isSuccess) {
-            objectDetector = cpuAttempt.getOrThrow()
-            _status.value = TrackerStatus.Ready("CPU INT8")
-            return
-        }
-
-        val gpuAttempt = runCatching { createDetector(Delegate.GPU) }
-        if (gpuAttempt.isSuccess) {
-            objectDetector = gpuAttempt.getOrThrow()
-            _status.value = TrackerStatus.Ready("GPU")
-        } else {
-            _status.value = TrackerStatus.Error(
-                cpuAttempt.exceptionOrNull()?.localizedMessage ?: "Falha ao carregar MediaPipe",
-            )
+        if (OBJECT_DETECTION_ENABLED && objectDetector == null) {
+            Thread {
+                val detector = runCatching { createDetector(Delegate.GPU) }
+                    .getOrElse { runCatching { createDetector(Delegate.CPU) }.getOrNull() }
+                if (detector != null) {
+                    objectDetector = detector
+                    if (_status.value is TrackerStatus.Idle || _status.value is TrackerStatus.ModelMissing) {
+                        _status.value = TrackerStatus.Ready("EfficientDet IA")
+                    }
+                }
+            }.start()
         }
     }
 
@@ -337,7 +335,8 @@ class Object3DTracker(
      */
     fun analyzeFrame(frame: Frame, minIntervalMs: Long = INFERENCE_INTERVAL_MS) {
         val now = SystemClock.uptimeMillis()
-        val needInference = objectDetector != null &&
+        val needInference = OBJECT_DETECTION_ENABLED &&
+            objectDetector != null &&
             (now - lastInferenceMs.get() >= minIntervalMs) &&
             isProcessing.compareAndSet(false, true)
         val needTextureSample = (now - lastSurfaceSampleMs.get() >= SURFACE_SAMPLE_INTERVAL_MS)
@@ -1135,9 +1134,21 @@ class Object3DTracker(
         val tanHalfV = kotlin.math.tan(Math.toRadians((fovV / 2f).toDouble())).toFloat()
         val tanHalfH = kotlin.math.tan(Math.toRadians((fovH / 2f).toDouble())).toFloat()
 
-        // Accurate pinhole distance respecting active zoom (0.5x ultrawide vs 1.0x)
+        // Accurate depth-fused distance: prefer calibrated ARCore/LiteRT box median depth, fall back to zoom-adjusted pinhole
         val boxFracH = (box.height() / imgH).coerceIn(0.08f, 0.92f)
-        val estDist = (cat.defaultHeight / (2f * boxFracH * tanHalfV)).coerceIn(0.75f, 4.80f)
+        val pinholeDist = (cat.defaultHeight / (2f * boxFracH * tanHalfV)).coerceIn(0.70f, 4.80f)
+        val normBox = RectF(
+            (box.left / imgW).coerceIn(0f, 1f),
+            (box.top / imgH).coerceIn(0f, 1f),
+            (box.right / imgW).coerceIn(0f, 1f),
+            (box.bottom / imgH).coerceIn(0f, 1f),
+        )
+        val measuredDist = hybridDepthProvider.sampleBoxMedianDepthMeters(normBox)
+        val estDist = if (measuredDist != null) {
+            (0.75f * measuredDist + 0.25f * pinholeDist).coerceIn(0.55f, 5.40f)
+        } else {
+            pinholeDist
+        }
 
         val normX = (box.centerX() / imgW) - 0.5f
         val objYawRad = Math.toRadians((yawDegrees + normX * fovH).toDouble())
@@ -1265,6 +1276,7 @@ class Object3DTracker(
     fun release() {
         runCatching { objectDetector?.close() }
         objectDetector = null
+        runCatching { hybridDepthProvider.close() }
         synchronized(bitmapLock) {
             lastCameraBitmap?.recycle()
             lastCameraBitmap = null
@@ -1359,16 +1371,18 @@ class Object3DTracker(
     data class CardinalInfo(val side: String, val wallRotY: Float)
 
     companion object {
-        const val OBJECT_DETECTION_ENABLED = false
+        const val OBJECT_DETECTION_ENABLED = true
         const val MODEL_ASSET_NAME = "efficientdet_lite0.tflite"
-        const val SCORE_THRESHOLD = 0.36f
-        const val MAX_RESULTS = 10
+        const val SCORE_THRESHOLD = 0.46f
+        const val MAX_RESULTS = 6
         const val INFERENCE_INTERVAL_MS = 260L
-        const val SURFACE_SAMPLE_INTERVAL_MS = 420L
+        const val SURFACE_SAMPLE_INTERVAL_MS = 200L
         const val LIVE_SCENE_INTERVAL_MS = 180L
-        const val VIDEO_MAP_INTERVAL_MS = 220L
+        const val VIDEO_MAP_INTERVAL_MS = 180L
+        const val AR_DEPTH_INTERVAL_MS = 140L
         const val MEDIAPIPE_STALE_MS = 1100L
-        const val SPATIAL_NMS_RADIUS_METERS = 0.68f
+        const val SPATIAL_NMS_RADIUS_METERS = 0.85f
+        const val MAX_ROOM_OBJECTS = 24
 
         fun horizontalFovDegrees(zoomRatio: Float): Float {
             val z = zoomRatio.coerceIn(0.45f, 4.0f)
@@ -1394,25 +1408,27 @@ class Object3DTracker(
 
         /**
          * 3D Spatial Non-Maximum Suppression (NMS):
-         * Fuses duplicate detections by weighted average and prefers MediaPipe labels + real
-         * textures over geometric-only detections when both occupy the same 3D space.
+         * Fuses duplicate detections by weighted average and prevents object spam ("50 obj" bug).
          */
         fun mergeWithSpatialNms(
             existing: List<ScannedObject3D>,
             candidate: ScannedObject3D,
             radiusMeters: Float = SPATIAL_NMS_RADIUS_METERS,
         ): List<ScannedObject3D> {
-            val effectiveRadius = if (candidate.category == ObjectCategory.CHAIR || candidate.category == ObjectCategory.PLANT) {
-                minOf(radiusMeters, 0.50f)
-            } else {
-                radiusMeters
+            val effectiveRadius = when (candidate.category) {
+                ObjectCategory.CHAIR, ObjectCategory.PLANT -> minOf(radiusMeters, 0.62f)
+                ObjectCategory.BICYCLE, ObjectCategory.SOFA, ObjectCategory.BED, ObjectCategory.DINING_TABLE -> maxOf(radiusMeters, 1.05f)
+                else -> radiusMeters
             }
             val matchIndex = existing.indexOfFirst { item ->
                 val dist = hypot((item.x - candidate.x).toDouble(), (item.z - candidate.z).toDouble())
                 (item.category == candidate.category && dist < effectiveRadius) ||
-                    (item.captureSource != candidate.captureSource && dist < 0.44)
+                    (item.captureSource != candidate.captureSource && dist < 0.52)
             }
-            if (matchIndex < 0) return existing + candidate
+            if (matchIndex < 0) {
+                if (existing.size >= MAX_ROOM_OBJECTS) return existing
+                return existing + candidate
+            }
 
             val current = existing[matchIndex]
             val prevW = current.detectionCount.toFloat()

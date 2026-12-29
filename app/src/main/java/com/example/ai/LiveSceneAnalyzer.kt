@@ -48,11 +48,11 @@ class LiveSceneAnalyzer {
     ): List<LiveSceneSuggestion> {
         val raw = mutableListOf<LiveSceneSuggestion>()
 
-        // 1. Prioritize REAL neural-network MediaPipe detections first (exact class + tight box)
+        // 1. Real neural-network detections from EfficientDet-Lite0 (MediaPipe)
         val neuralObjects = mediaPipeDetections
-            .filter { it.category != ObjectCategory.UNKNOWN && it.confidence >= 0.34f }
+            .filter { it.category != ObjectCategory.UNKNOWN && it.confidence >= 0.45f }
             .sortedByDescending { it.confidence }
-            .take(5)
+            .take(6)
 
         neuralObjects.forEachIndexed { idx, det ->
             val iw = det.imageWidth.coerceAtLeast(1).toFloat()
@@ -64,8 +64,8 @@ class LiveSceneAnalyzer {
                 (det.boundingBox.bottom / ih).coerceIn(0f, 1f),
             )
             // Ignore degenerate tiny or full-screen boxes
-            if (normBox.width() < 0.05f || normBox.height() < 0.05f) return@forEachIndexed
-            if (normBox.width() > 0.96f && normBox.height() > 0.96f) return@forEachIndexed
+            if (normBox.width() < 0.06f || normBox.height() < 0.06f) return@forEachIndexed
+            if (normBox.width() > 0.94f && normBox.height() > 0.94f) return@forEachIndexed
 
             val stats = sampleBoxStats(bitmap, normBox)
             raw += LiveSceneSuggestion(
@@ -77,7 +77,7 @@ class LiveSceneAnalyzer {
                 } else {
                     SurfaceKind.OBJECT
                 },
-                confidence = det.confidence.coerceIn(0.35f, 0.99f),
+                confidence = det.confidence.coerceIn(0.45f, 0.99f),
                 boxNorm = normBox,
                 dominantColorHex = stats.dominantHex,
                 secondaryColorHex = stats.secondaryHex,
@@ -86,143 +86,76 @@ class LiveSceneAnalyzer {
             )
         }
 
-        // 2. Downsample frame to 64x84 for crisp structural edge & horizon analysis
-        val gw = 64
-        val gh = 84
-        val small = Bitmap.createScaledBitmap(bitmap, gw, gh, true)
-        val pixels = IntArray(gw * gh)
-        small.getPixels(pixels, 0, gw, 0, 0, gw, gh)
-        if (small !== bitmap) small.recycle()
+        // 2. High-threshold architectural Door / Window hints ONLY (no generic Parede/Piso/Escada/Telhado/blob guesses)
+        if (pitchDegrees in -16f..28f) {
+            val gw = 64
+            val gh = 84
+            val small = Bitmap.createScaledBitmap(bitmap, gw, gh, true)
+            val pixels = IntArray(gw * gh)
+            small.getPixels(pixels, 0, gw, 0, 0, gw, gh)
+            if (small !== bitmap) small.recycle()
 
-        val luma = FloatArray(gw * gh)
-        val rArr = IntArray(gw * gh)
-        val gArr = IntArray(gw * gh)
-        val bArr = IntArray(gw * gh)
-        val sat = FloatArray(gw * gh)
-
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r = Color.red(c)
-            val g = Color.green(c)
-            val b = Color.blue(c)
-            rArr[i] = r; gArr[i] = g; bArr[i] = b
-            luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
-            val mx = max(r, max(g, b)).toFloat()
-            val mn = min(r, min(g, b)).toFloat()
-            sat[i] = if (mx > 1f) (mx - mn) / mx else 0f
-        }
-
-        val gradX = FloatArray(gw * gh)
-        val gradY = FloatArray(gw * gh)
-        val edgeMag = FloatArray(gw * gh)
-        val colVertEdge = FloatArray(gw)
-        val rowHorizEdge = FloatArray(gh)
-
-        for (y in 1 until gh - 1) {
-            for (x in 1 until gw - 1) {
-                val i = y * gw + x
-                // Weighted 3x3 Sobel-like gradient for cleaner straight lines (noise resistant)
-                val gx = abs(
-                    (luma[i - gw + 1] + 2f * luma[i + 1] + luma[i + gw + 1]) -
-                        (luma[i - gw - 1] + 2f * luma[i - 1] + luma[i + gw - 1]),
-                ) * 0.25f
-                val gy = abs(
-                    (luma[i + gw - 1] + 2f * luma[i + gw] + luma[i + gw + 1]) -
-                        (luma[i - gw - 1] + 2f * luma[i - gw] + luma[i - gw + 1]),
-                ) * 0.25f
-                gradX[i] = gx
-                gradY[i] = gy
-                edgeMag[i] = (gx + gy).coerceAtMost(1f)
-                if (y in (gh * 0.12f).toInt()..(gh * 0.86f).toInt()) {
-                    colVertEdge[x] += gx
-                }
-                rowHorizEdge[y] += gy
+            val luma = FloatArray(gw * gh)
+            val rArr = IntArray(gw * gh)
+            val gArr = IntArray(gw * gh)
+            val bArr = IntArray(gw * gh)
+            for (i in pixels.indices) {
+                val c = pixels[i]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                rArr[i] = r; gArr[i] = g; bArr[i] = b
+                luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
             }
-        }
 
-        val upperBandStats = sampleBandStats(rArr, gArr, bArr, luma, edgeMag, gw, gh, (gh * 0.10f).toInt(), (gh * 0.45f).toInt())
-        val lowerBandStats = sampleBandStats(rArr, gArr, bArr, luma, edgeMag, gw, gh, (gh * 0.65f).toInt(), (gh * 0.94f).toInt())
+            val gradX = FloatArray(gw * gh)
+            val gradY = FloatArray(gw * gh)
+            val edgeMag = FloatArray(gw * gh)
+            val colVertEdge = FloatArray(gw)
+            for (y in 1 until gh - 1) {
+                for (x in 1 until gw - 1) {
+                    val i = y * gw + x
+                    val gx = abs(
+                        (luma[i - gw + 1] + 2f * luma[i + 1] + luma[i + gw + 1]) -
+                            (luma[i - gw - 1] + 2f * luma[i - 1] + luma[i + gw - 1]),
+                    ) * 0.25f
+                    val gy = abs(
+                        (luma[i + gw - 1] + 2f * luma[i + gw] + luma[i + gw + 1]) -
+                            (luma[i - gw - 1] + 2f * luma[i - gw] + luma[i - gw + 1]),
+                    ) * 0.25f
+                    gradX[i] = gx
+                    gradY[i] = gy
+                    edgeMag[i] = (gx + gy).coerceAtMost(1f)
+                    if (y in (gh * 0.12f).toInt()..(gh * 0.86f).toInt()) {
+                        colVertEdge[x] += gx
+                    }
+                }
+            }
+            val upperBandStats = sampleBandStats(rArr, gArr, bArr, luma, edgeMag, gw, gh, (gh * 0.10f).toInt(), (gh * 0.45f).toInt())
 
-        // 3. Structural Surface Classification (Piso & Parede)
-        // Piso: detected cleanly when looking down OR when lower band is homogeneous beneath a horizontal horizon edge
-        val horizonY = findHorizonRow(rowHorizEdge, gh)
-        if (pitchDegrees < -20f || (pitchDegrees < -8f && lowerBandStats.edgeDensity < 0.085f && lowerBandStats.lumaStd < 0.16f)) {
-            val topFrac = if (pitchDegrees < -28f) 0.26f else (horizonY.toFloat() / gh).coerceIn(0.46f, 0.72f)
-            val floorBox = RectF(0.10f, topFrac, 0.90f, 0.94f)
-            val fStats = sampleBoxStatsFromGrid(rArr, gArr, bArr, luma, gw, gh, floorBox)
-            raw += LiveSceneSuggestion(
-                id = "struct_floor",
-                labelPt = "Piso",
-                category = ObjectCategory.UNKNOWN,
-                surfaceKind = SurfaceKind.FLOOR,
-                confidence = if (pitchDegrees < -26f) 0.88f else 0.74f,
-                boxNorm = floorBox,
-                dominantColorHex = fStats.dominantHex,
-                secondaryColorHex = fStats.secondaryHex,
-                roughness = fStats.roughness,
-            )
-        }
-
-        // Parede: upper-mid wall region with genuinely low edge texture (prevents flagging cluttered shelves as plain walls)
-        if (pitchDegrees in -24f..32f && upperBandStats.edgeDensity < 0.095f && upperBandStats.lumaStd < 0.19f) {
-            val bottomFrac = if (horizonY > gh * 0.42f) (horizonY.toFloat() / gh).coerceIn(0.42f, 0.66f) else 0.56f
-            val wallBox = RectF(0.08f, 0.12f, 0.92f, bottomFrac)
-            val wStats = sampleBoxStatsFromGrid(rArr, gArr, bArr, luma, gw, gh, wallBox)
-            raw += LiveSceneSuggestion(
-                id = "struct_wall",
-                labelPt = "Parede",
-                category = ObjectCategory.UNKNOWN,
-                surfaceKind = SurfaceKind.WALL,
-                confidence = (0.90f - upperBandStats.edgeDensity * 3.8f).coerceIn(0.58f, 0.92f),
-                boxNorm = wallBox,
-                dominantColorHex = wStats.dominantHex,
-                secondaryColorHex = wStats.secondaryHex,
-                roughness = wStats.roughness,
-            )
-        }
-
-        // 4. Strict Window Detection: bright opening SIGNIFICANTLY brighter than surrounding wall + 4 strong frame edges
-        if (pitchDegrees in -16f..34f) {
             detectWindowStrict(luma, gradX, gradY, rArr, gArr, bArr, gw, gh, upperBandStats.meanLuma, zoomRatio)?.let { win ->
-                if (raw.none { it.isFromMediaPipe && iou(it.boxNorm, win.boxNorm) > 0.35f }) {
+                if (win.confidence >= 0.72f && raw.none { it.isFromMediaPipe && iou(it.boxNorm, win.boxNorm) > 0.30f }) {
                     raw += win
                 }
             }
-        }
-
-        // 5. Strict Door Detection: tall vertical frame reaching lower zone with strong dual edges + distinct interior color
-        if (pitchDegrees in -16f..22f) {
             detectDoorStrict(colVertEdge, gradX, gradY, rArr, gArr, bArr, luma, gw, gh, upperBandStats, zoomRatio)?.let { door ->
-                if (raw.none { it.isFromMediaPipe && iou(it.boxNorm, door.boxNorm) > 0.40f }) {
+                if (door.confidence >= 0.72f && raw.none { it.isFromMediaPipe && iou(it.boxNorm, door.boxNorm) > 0.35f }) {
                     raw += door
                 }
             }
         }
 
-        // 6. Fallback CV furniture clustering ONLY when MediaPipe didn't already find objects in this frame
-        if (neuralObjects.isEmpty() && pitchDegrees <= 24f) {
-            detectPlantFallback(rArr, gArr, bArr, sat, luma, edgeMag, gw, gh)?.let { raw += it }
-            detectFallbackFurniture(
-                rArr, gArr, bArr, luma, edgeMag, gradX, gradY, gw, gh,
-                upperBandStats.meanR, upperBandStats.meanG, upperBandStats.meanB,
-            ).forEach { cand ->
-                if (raw.none { it.surfaceKind == SurfaceKind.OBJECT && iou(it.boxNorm, cand.boxNorm) > 0.38f }) {
-                    raw += cand
-                }
-            }
-        }
-
-        // 7. Temporal IoU Tracking + EMA Box Smoothing (eliminates jumpy boxes!)
+        // 3. Multi-frame IoU Tracking + EMA Box Smoothing (eliminates jumpy/flickering boxes)
         val prioritized = (raw.filter { it.isFromMediaPipe } + raw.filter { !it.isFromMediaPipe }.sortedByDescending { it.confidence })
             .take(6)
 
         val stabilized = prioritized.map { cand ->
             val prev = prevSuggestions.firstOrNull {
-                (it.labelPt == cand.labelPt || it.category == cand.category && cand.category != ObjectCategory.UNKNOWN) &&
-                    iou(it.boxNorm, cand.boxNorm) > 0.22f
+                (it.labelPt == cand.labelPt || (it.category == cand.category && cand.category != ObjectCategory.UNKNOWN)) &&
+                    iou(it.boxNorm, cand.boxNorm) > 0.25f
             }
             if (prev != null) {
-                val a = if (cand.isFromMediaPipe) 0.58f else 0.38f
+                val a = if (cand.isFromMediaPipe) 0.56f else 0.35f
                 val smoothed = RectF(
                     prev.boxNorm.left * (1f - a) + cand.boxNorm.left * a,
                     prev.boxNorm.top * (1f - a) + cand.boxNorm.top * a,
@@ -232,7 +165,7 @@ class LiveSceneAnalyzer {
                 cand.copy(
                     boxNorm = smoothed,
                     stabilityFrames = (prev.stabilityFrames + 1).coerceAtMost(24),
-                    confidence = (prev.confidence * 0.52f + cand.confidence * 0.48f).coerceIn(0.35f, 0.98f),
+                    confidence = (prev.confidence * 0.50f + cand.confidence * 0.50f).coerceIn(0.42f, 0.99f),
                 )
             } else {
                 cand
